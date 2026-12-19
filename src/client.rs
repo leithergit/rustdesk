@@ -3345,6 +3345,15 @@ impl LoginConfigHandler {
                     option.show_my_cursor = BoolOption::No.into();
                 }
             }
+        } else if name == "video-grayscale" {
+            let on = !config.options.get(&name).map(|v| !v.is_empty()).unwrap_or(false);
+            if on {
+                config.options.insert(name.clone(), "Y".to_owned());
+            } else {
+                config.options.remove(&name);
+            }
+            self.config.options = config.options.clone();
+            option.video_grayscale = (if on { BoolOption::Yes } else { BoolOption::No }).into();
         } else if name == "show-my-cursor" {
             config.show_my_cursor.v = !config.show_my_cursor.v;
             option.show_my_cursor = if config.show_my_cursor.v {
@@ -3459,6 +3468,9 @@ impl LoginConfigHandler {
         }
         if self.get_toggle_option("disable-audio") {
             msg.disable_audio = BoolOption::Yes.into();
+        }
+        if self.get_toggle_option("video-grayscale") {
+            msg.video_grayscale = BoolOption::Yes.into();
         }
         if !view_only && self.get_toggle_option(keys::OPTION_ENABLE_FILE_COPY_PASTE) {
             msg.enable_file_transfer = BoolOption::Yes.into();

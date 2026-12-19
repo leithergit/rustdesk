@@ -196,12 +196,57 @@ impl Frame<'_> {
         yuv: &'a mut Vec<u8>,
         mid_data: &mut Vec<u8>,
     ) -> ResultType<EncodeInput<'a>> {
+        self.to_ex(yuvfmt, yuv, mid_data, false)
+    }
+
+    /// Like `to`, but with `gray` the chroma planes are set to 128 after conversion, so the
+    /// encoder gets a grayscale picture (only the Y plane carries detail). Texture frames
+    /// (GPU encoders) are passed through unchanged.
+    pub fn to_ex<'a>(
+        &'a self,
+        yuvfmt: EncodeYuvFormat,
+        yuv: &'a mut Vec<u8>,
+        mid_data: &mut Vec<u8>,
+        gray: bool,
+    ) -> ResultType<EncodeInput<'a>> {
         match self {
             Frame::PixelBuffer(pixelbuffer) => {
+                let fmt = if gray { Some(yuvfmt.clone()) } else { None };
                 convert_to_yuv(&pixelbuffer, yuvfmt, yuv, mid_data)?;
+                if let Some(fmt) = fmt {
+                    fill_neutral_chroma(&fmt, yuv);
+                }
                 Ok(EncodeInput::YUV(yuv))
             }
             Frame::Texture(texture) => Ok(EncodeInput::Texture(*texture)),
+        }
+    }
+}
+
+/// Sets U and V (or interleaved UV for NV12) to 128, the neutral value, leaving Y as is.
+pub fn fill_neutral_chroma(fmt: &EncodeYuvFormat, yuv: &mut [u8]) {
+    let ch = match fmt.pixfmt {
+        Pixfmt::I444 => fmt.h,
+        Pixfmt::I420 | Pixfmt::NV12 => (fmt.h + 1) / 2,
+        _ => return,
+    };
+    let mut fill = |off: usize, stride: usize| {
+        let end = off.saturating_add(stride.saturating_mul(ch)).min(yuv.len());
+        if off < end {
+            yuv[off..end].fill(128);
+        }
+    };
+    match fmt.pixfmt {
+        Pixfmt::NV12 => {
+            if let Some(&s) = fmt.stride.get(1) {
+                fill(fmt.u, s);
+            }
+        }
+        _ => {
+            if let (Some(&su), Some(&sv)) = (fmt.stride.get(1), fmt.stride.get(2)) {
+                fill(fmt.u, su);
+                fill(fmt.v, sv);
+            }
         }
     }
 }

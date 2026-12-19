@@ -5332,6 +5332,13 @@ impl Connection<'_> {
                 }
             }
         }
+        if let Ok(q) = o.video_grayscale.enum_value() {
+            if q != BoolOption::NotSet {
+                let on = q == BoolOption::Yes;
+                log::info!("VFLOW gray requested by peer c={} on={}", self.inner.id, on);
+                video_service::set_conn_gray(self.inner.id, on);
+            }
+        }
         if let Ok(q) = o.disable_audio.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_audio = q == BoolOption::Yes;
@@ -5717,6 +5724,7 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        video_service::set_conn_gray(self.inner.id, false);
         video_service::set_conn_video_ack(self.inner.id, false);
         #[cfg(windows)]
         self.privacy_preparation.take();
