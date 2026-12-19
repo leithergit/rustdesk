@@ -31,6 +31,11 @@ def take(name, keep_arch, keep_names=()):
     j['steps'] = steps
     return j
 win = take('build-for-windows-flutter', {'x86_64'})
+# windows-2022 images no longer ship unzip, which flutter needs; upstream added this step after 1.5.5 (#17560)
+if not any('unzip' in (st.get('name') or '') for st in win['steps']):
+    i = next(k for k, st in enumerate(win['steps']) if st.get('name') == 'Install flutter')
+    win['steps'].insert(i, {'name': 'Ensure unzip is available for Flutter', 'shell': 'bash',
+        'run': 'if ! command -v unzip >/dev/null; then\n  choco install unzip --yes --no-progress\n  echo "C:/ProgramData/chocolatey/bin" >> "$GITHUB_PATH"\nfi\n'})
 win['steps'].append({'name':'Upload installer and portable exe','uses':'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a',
     'with':{'name':'rustdesk-lowbw-${{ env.VERSION }}-windows-x64','path':'./SignOutput','if-no-files-found':'error'}})
 # macOS arm64 needs the Flutter 3.44 source patch, keep it there
