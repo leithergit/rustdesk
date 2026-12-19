@@ -207,6 +207,60 @@ pub fn video_ack_window() -> usize {
         .clamp(1, 8)
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GrayMode {
+    Off,
+    Always,
+    LowBw,
+}
+
+/// Grayscale video: chroma planes are set to 128 before encoding, so only brightness is sent.
+/// Env `RUSTDESK_GRAYSCALE` or option `video-grayscale`, read on the controlled side:
+/// `1`/`Y` = always, `lowbw` = only while the AV1 (libaom) encoder is in low-bandwidth mode,
+/// anything else = off (default). Software (YUV) encoders only; GPU texture encoding is untouched.
+pub fn gray_mode() -> GrayMode {
+    lazy_static::lazy_static! {
+        static ref MODE: GrayMode = {
+            let v = env_or_option("RUSTDESK_GRAYSCALE", "video-grayscale");
+            let v = v.trim();
+            if v == "1" || v.eq_ignore_ascii_case("y") {
+                GrayMode::Always
+            } else if v.eq_ignore_ascii_case("lowbw") || v.eq_ignore_ascii_case("auto") {
+                GrayMode::LowBw
+            } else {
+                GrayMode::Off
+            }
+        };
+    }
+    *MODE
+}
+
+lazy_static::lazy_static! {
+    // Connections whose controller turned on grayscale from its session menu.
+    static ref GRAY_CONNS: Mutex<HashSet<i32>> = Default::default();
+}
+
+/// Grayscale requested by a controller (menu "Grayscale"). Any such viewer turns it on.
+pub fn set_conn_gray(conn_id: i32, on: bool) {
+    let mut conns = GRAY_CONNS.lock().unwrap();
+    if on {
+        conns.insert(conn_id);
+    } else {
+        conns.remove(&conn_id);
+    }
+}
+
+fn gray_now() -> bool {
+    if !GRAY_CONNS.lock().unwrap().is_empty() {
+        return true;
+    }
+    match gray_mode() {
+        GrayMode::Off => false,
+        GrayMode::Always => true,
+        GrayMode::LowBw => scrap::aom::LOWBW_ACTIVE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Timestamped per-frame logs ("VFLOW ...") for encode, send and ack.
 /// Env `RUSTDESK_VFLOW_LOG=1` or option `vflow-log` = `Y`.
 pub fn vflow_log_enabled() -> bool {
@@ -863,6 +917,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut would_block_count = 0u32;
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
+    let mut last_gray = false;
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
@@ -1004,7 +1059,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    let gray = gray_now();
+                    if gray != last_gray {
+                        log::info!("VFLOW gray {}", if gray { "on" } else { "off" });
+                        last_gray = gray;
+                    }
+                    let frame = frame.to_ex(encoder.yuvfmt(), &mut yuv, &mut mid_data, gray)?;
                     static_refresh.on_frame(&frame);
                     let result = handle_one_frame(
                         display_idx,

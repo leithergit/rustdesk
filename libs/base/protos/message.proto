@@ -700,6 +700,8 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  // lowbw prototype: controlled side sends luma only (U/V = 128). High number to stay clear of upstream.
+  BoolOption video_grayscale = 101;
 }
 
 message TestDelay {

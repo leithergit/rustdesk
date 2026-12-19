@@ -128,6 +128,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Custom", "自訂"),
         ("Show remote cursor", "顯示遠端游標"),
         ("Show quality monitor", "顯示品質監測"),
+        ("Grayscale (saves bandwidth)", "灰階畫面（省頻寬）"),
         ("Disable clipboard", "停用剪貼簿"),
         ("Lock after session end", "工作階段結束後鎖定電腦"),
         ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del"),
