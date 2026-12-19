@@ -47,6 +47,18 @@ win['steps'].append({'name':'Upload installer and portable exe','uses':'actions/
 # macOS arm64 needs the Flutter 3.44 source patch, keep it there
 # macOS x86_64 dropped: Lee asked for Apple silicon only (the Intel build failed)
 mac = take('build-for-macOS', {'aarch64'}, keep_names={'Patch RustDesk sources for Flutter 3.44 (arm64)'})
+# Xcode ad-hoc signs the app, then build.py copies `service` into Contents/MacOS, which breaks the
+# bundle seal: macOS then calls the downloaded app "damaged". Re-sign ad-hoc before the dmg is made.
+mac_sign = {'name': 'Ad-hoc sign RustDesk.app (unsigned build)', 'run':
+    'APP=./flutter/build/macos/Build/Products/Release/RustDesk.app\n'
+    'if [ -f ./.github/scripts/sign-macos-app.sh ]; then\n'
+    '  bash ./.github/scripts/sign-macos-app.sh "$APP" - ./flutter/macos/Runner/Release.entitlements\n'
+    'else\n'
+    '  codesign --force --deep --options runtime --sign - --entitlements ./flutter/macos/Runner/Release.entitlements "$APP"\n'
+    '  codesign --verify --deep --strict --verbose=2 "$APP"\n'
+    'fi\n'}
+i = next(k for k, st in enumerate(mac['steps']) if st.get('name') == 'create unsigned dmg')
+mac['steps'].insert(i, mac_sign)
 lin = take('build-rustdesk-linux', {'x86_64'})
 jobs = {
  'generate-bridge': {'uses':'./.github/workflows/bridge.yml','with':{'use-cache':True}},
