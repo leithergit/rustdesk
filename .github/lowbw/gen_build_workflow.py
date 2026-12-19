@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Generates .github/workflows/lowbw-build.yml from upstream flutter-build.yml:
-# Windows x64, macOS (Intel + Apple silicon) and Ubuntu x64 Flutter builds, unsigned, as artifacts.
+# Windows x64, macOS arm64 (Apple silicon) and Ubuntu x64 Flutter builds, unsigned, as artifacts.
 # usage: gen_build_workflow.py <flutter-build.yml> <out.yml>
 import yaml, sys, copy
 src, dst = sys.argv[1], sys.argv[2]
@@ -39,20 +39,21 @@ if not any('unzip' in (st.get('name') or '') for st in win['steps']):
 win['steps'].append({'name':'Upload installer and portable exe','uses':'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a',
     'with':{'name':'rustdesk-lowbw-${{ env.VERSION }}-windows-x64','path':'./SignOutput','if-no-files-found':'error'}})
 # macOS arm64 needs the Flutter 3.44 source patch, keep it there
-mac = take('build-for-macOS', {'x86_64','aarch64'}, keep_names={'Patch RustDesk sources for Flutter 3.44 (arm64)'})
+# macOS x86_64 dropped: Lee asked for Apple silicon only (the Intel build failed)
+mac = take('build-for-macOS', {'aarch64'}, keep_names={'Patch RustDesk sources for Flutter 3.44 (arm64)'})
 lin = take('build-rustdesk-linux', {'x86_64'})
 jobs = {
  'generate-bridge': {'uses':'./.github/workflows/bridge.yml','with':{'use-cache':True}},
  'build-RustDeskTempTopMostWindow': {'uses':'./.github/workflows/third-party-RustDeskTempTopMostWindow.yml',
      'with':{'upload-artifact':True,'target':'windows-2022','configuration':'Release','platform':'x64','target_version':'Windows10'}},
  'build-for-windows-flutter': win, 'build-for-macOS': mac, 'build-rustdesk-linux': lin}
-out = {'name':'Low-bandwidth build (Windows x64, macOS, Ubuntu; Flutter UI, unsigned)',
+out = {'name':'Low-bandwidth build (Windows x64, macOS arm64, Ubuntu; Flutter UI, unsigned)',
  'on': {'push': {'branches': ['lowbw-*']}, 'workflow_dispatch': None},
  'concurrency': {'group':'lowbw-${{ github.ref }}','cancel-in-progress': True},
  'permissions': {'contents':'read'}, 'env': env, 'jobs': jobs}
 txt = yaml.safe_dump(out, sort_keys=False, allow_unicode=True, width=200)
 txt = txt.replace('inputs.upload-artifact', 'true').replace('inputs.publish-update-metadata', 'false')
-hdr = ("# Builds this branch for Windows x64, macOS (Intel + Apple silicon) and Ubuntu x64, unsigned,\n"
+hdr = ("# Builds this branch for Windows x64, macOS arm64 (Apple silicon) and Ubuntu x64, unsigned,\n"
        "# as Actions artifacts. Runs on push to the lowbw branches (a workflow_dispatch-only file on a\n"
        "# non-default branch never shows in the Actions tab). Generated from flutter-build.yml.\n")
 open(dst,'w',encoding='utf-8').write(hdr+txt)

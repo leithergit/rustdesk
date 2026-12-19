@@ -89,7 +89,7 @@ for c in "${picks[@]}"; do
       echo "git show origin/master:.github/lowbw/gen_build_workflow.py > /tmp/gen.py"
       echo "python3 /tmp/gen.py .github/workflows/flutter-build.yml .github/workflows/lowbw-build.yml"
       echo "git add .github/workflows/lowbw-build.yml && git commit -m 'CI: lowbw build'"
-      echo "git push origin $target   # starts the Windows / macOS / Ubuntu builds"
+      echo "git push origin $target   # starts the Windows / macOS arm64 / Ubuntu builds"
       echo '```'
     } > "$REPORT"
     echo "conflict in: $files"; out "result=conflict"; exit 2
@@ -104,7 +104,7 @@ if ! python3 "$GEN" .github/workflows/flutter-build.yml .github/workflows/lowbw-
 fi
 cat /tmp/lowbw-gen.log
 git add .github/workflows/lowbw-build.yml
-git commit -q -m "CI: Windows x64, macOS and Ubuntu Flutter builds of this branch (unsigned, as Actions artifacts)
+git commit -q -m "CI: Windows x64, macOS arm64 and Ubuntu Flutter builds of this branch (unsigned, as Actions artifacts)
 
 Generated from flutter-build.yml of $tag by .github/lowbw/gen_build_workflow.py."
 git log --oneline "refs/upstream-tags/$tag^{commit}..HEAD"

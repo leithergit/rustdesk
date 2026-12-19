@@ -5,7 +5,7 @@
 1. 查官方 rustdesk/rustdesk 最新的版本标签（x.y.z）。
 2. 若 fork 上还没有 `lowbw-<标签>` 分支，就把最新 lowbw 分支上的提交（除 `CI:` 提交外）逐个 cherry-pick 到新标签上。
 3. 用 `gen_build_workflow.py` 从新标签的 `flutter-build.yml` 重新生成 `lowbw-build.yml`，作为最后一个 `CI:` 提交。
-4. 推送 `lowbw-<标签>` 分支，推送会自动触发 Windows x64、macOS、Ubuntu 编译（未签名，产物在该次运行的 Artifacts 里）。
+4. 推送 `lowbw-<标签>` 分支，推送会自动触发 Windows x64、macOS arm64、Ubuntu 编译（未签名，产物在该次运行的 Artifacts 里）。
 5. 有冲突就什么都不推，在本仓库开一个 issue，写明冲突文件和手工处理的命令。
 
 只推分支，不推标签（推标签会触发官方的发布流程）。
