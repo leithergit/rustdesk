@@ -294,6 +294,11 @@ pub struct VideoQoS {
     users: HashMap<i32, UserData>,
     displays: HashMap<String, DisplayData>,
     bitrate_store: u32,
+    // conn id -> delivery rate (kbps) measured from video acks
+    bw_caps: HashMap<i32, u32>,
+    // ratio last handed to the encoder, and kbps per unit of ratio for this encoder
+    last_effective_ratio: f32,
+    kbps_per_ratio: f32,
     adjust_ratio_instant: Instant,
     abr_config: bool,
     first_reply_adjusts_ratio: bool, // false on Linux, where it can create vaapi twice
@@ -309,6 +314,9 @@ impl Default for VideoQoS {
             users: Default::default(),
             displays: Default::default(),
             bitrate_store: 0,
+            bw_caps: Default::default(),
+            last_effective_ratio: 0.0,
+            kbps_per_ratio: 0.0,
             adjust_ratio_instant: Instant::now(),
             abr_config: true,
             first_reply_adjusts_ratio: !cfg!(target_os = "linux"),
@@ -358,6 +366,49 @@ impl VideoQoS {
     // Store bitrate for later use
     pub fn store_bitrate(&mut self, bitrate: u32) {
         self.bitrate_store = bitrate;
+        if bitrate > 0 && self.last_effective_ratio > 0.0 {
+            // Encoders map ratio to bitrate linearly (base_bitrate * ratio).
+            self.kbps_per_ratio = bitrate as f32 / self.last_effective_ratio;
+        }
+    }
+
+    /// Delivery rate measured from video acks for one viewer, or `None` to drop it.
+    pub fn user_bandwidth(&mut self, id: i32, kbps: Option<u32>) {
+        match kbps {
+            Some(k) => {
+                self.bw_caps.insert(id, k);
+            }
+            None => {
+                self.bw_caps.remove(&id);
+            }
+        }
+    }
+
+    /// Percent of the measured delivery rate the encoder may target.
+    /// Env `RUSTDESK_BW_CAP_PCT` or option `bw-cap-pct`; default 75, 0 turns the cap off.
+    fn bw_cap_pct() -> f32 {
+        lazy_static::lazy_static! {
+            static ref PCT: f32 = {
+                let v = match std::env::var("RUSTDESK_BW_CAP_PCT") {
+                    Ok(v) if !v.is_empty() => v,
+                    _ => Config::get_option("bw-cap-pct"),
+                };
+                v.trim().parse::<f32>().unwrap_or(75.0).clamp(0.0, 100.0)
+            };
+        }
+        *PCT
+    }
+
+    // Highest ratio whose bitrate stays under the slowest viewer's delivery rate.
+    fn bw_cap_ratio(&self) -> Option<f32> {
+        let pct = Self::bw_cap_pct();
+        if pct <= 0.0 || self.kbps_per_ratio <= 0.0 {
+            return None;
+        }
+        let kbps = *self.bw_caps.values().min()? as f32 * pct / 100.0;
+        let r = (kbps / self.kbps_per_ratio).clamp(BR_MIN_HIGH_RESOLUTION, BR_MAX);
+        // Coarse steps so the encoder is not reconfigured on every ack.
+        Some(((r * 50.0).floor() / 50.0).max(BR_MIN_HIGH_RESOLUTION))
     }
 
     // Get stored bitrate
@@ -370,7 +421,12 @@ impl VideoQoS {
         if self.ratio < BR_MIN_HIGH_RESOLUTION || self.ratio > BR_MAX {
             self.ratio = BR_BALANCED;
         }
-        self.ratio
+        let r = match self.bw_cap_ratio() {
+            Some(cap) => self.ratio.min(cap),
+            None => self.ratio,
+        };
+        self.last_effective_ratio = r;
+        r
     }
 
     // Check if any user is in recording mode
@@ -405,6 +461,7 @@ impl VideoQoS {
     // Clean up user session
     pub fn on_connection_close(&mut self, id: i32) {
         self.users.remove(&id);
+        self.bw_caps.remove(&id);
         if self.users.is_empty() {
             *self = Default::default();
             return;

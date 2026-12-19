@@ -1546,6 +1546,17 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    fn vflow_pts(vf: &VideoFrame) -> (i64, usize) {
+        use video_frame::Union::*;
+        match &vf.union {
+            Some(Vp8s(f)) | Some(Vp9s(f)) | Some(Av1s(f)) | Some(H264s(f)) | Some(H265s(f)) => (
+                f.frames.last().map(|e| e.pts).unwrap_or(-1),
+                f.frames.iter().map(|e| e.data.len()).sum(),
+            ),
+            _ => (-1, 0),
+        }
+    }
+
     fn contains_key_frame(vf: &VideoFrame) -> bool {
         use video_frame::Union::*;
         match &vf.union {
@@ -1717,6 +1728,28 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    // Ack on receipt, not after decoding: the ack tells the controlled side the
+                    // frame left the network, which is what its flow control needs.
+                    if crate::client::video_ack_enabled() {
+                        let mut misc = Misc::new();
+                        misc.set_video_received(true);
+                        let mut msg = Message::new();
+                        msg.set_misc(misc);
+                        allow_err!(peer.send(&msg).await);
+                    }
+                    if crate::client::vflow_log_enabled() {
+                        let pts = Self::vflow_pts(&vf);
+                        log::info!(
+                            "VFLOW recv d={} t={} pts={} bytes={}",
+                            vf.display,
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0),
+                            pts.0,
+                            pts.1
+                        );
+                    }
                     if !self.first_frame {
                         self.first_frame = true;
                         log::info!("Received first video frame");

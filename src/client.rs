@@ -77,6 +77,36 @@ use base::{
     message_proto::{option_message::BoolOption, *},
 };
 pub use helper::*;
+
+/// Desktop client sends `VideoReceived` for every video frame as soon as it is read off the
+/// socket, and asks for it with `video_ack_required`, so the controlled side can keep only a
+/// frame or two in flight instead of filling the socket and relay buffers on a slow link.
+/// Disable with env `RUSTDESK_VIDEO_ACK=0` or option `video-ack` = `N`.
+pub fn video_ack_enabled() -> bool {
+    lazy_static::lazy_static! {
+        static ref ON: bool = {
+            let v = match std::env::var("RUSTDESK_VIDEO_ACK") {
+                Ok(v) if !v.is_empty() => v,
+                _ => hbb_common::config::Config::get_option("video-ack"),
+            };
+            !(v == "0" || v.eq_ignore_ascii_case("n"))
+        };
+    }
+    *ON
+}
+
+pub fn vflow_log_enabled() -> bool {
+    lazy_static::lazy_static! {
+        static ref ON: bool = {
+            let v = match std::env::var("RUSTDESK_VFLOW_LOG") {
+                Ok(v) if !v.is_empty() => v,
+                _ => hbb_common::config::Config::get_option("vflow-log"),
+            };
+            v == "1" || v.eq_ignore_ascii_case("y")
+        };
+    }
+    *ON
+}
 use scrap::{
     codec::Decoder,
     record::{Recorder, RecorderContext},
@@ -3871,6 +3901,8 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
+            video_ack_required: video_ack_enabled()
+                && matches!(self.conn_type, ConnType::DEFAULT_CONN | ConnType::VIEW_CAMERA),
             ..Default::default()
         };
         if self.skips_saved_password() {
