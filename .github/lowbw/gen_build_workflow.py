@@ -4,7 +4,13 @@
 # usage: gen_build_workflow.py <flutter-build.yml> <out.yml>
 import yaml, sys, copy
 src, dst = sys.argv[1], sys.argv[2]
-d = yaml.safe_load(open(src, encoding='utf-8'))
+# YAML 1.1 reads on/off/yes/no as booleans, which turned the Linux job's matrix key "on"
+# (its runner) into "true:" and broke runs-on; only true/false are booleans here, as in GitHub's parser
+class Loader(yaml.SafeLoader): pass
+Loader.yaml_implicit_resolvers = {k: [r for r in v if r[0] != 'tag:yaml.org,2002:bool']
+                                  for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
+Loader.add_implicit_resolver('tag:yaml.org,2002:bool', __import__('re').compile(r'^(?:true|True|TRUE|false|False|FALSE)$'), list('tTfF'))
+d = yaml.load(open(src, encoding='utf-8'), Loader=Loader)
 env = d['env']
 for k in ['ANDROID_SIGNING_KEY','MACOS_P12_BASE64']: env.pop(k, None)
 env.update({'UPLOAD_ARTIFACT':'true','PUBLISH_UPDATE_METADATA':'false','SIGN_BASE_URL':'-2','TAG_NAME':'lowbw'})
@@ -57,6 +63,9 @@ hdr = ("# Builds this branch for Windows x64, macOS arm64 (Apple silicon) and Ub
        "# as Actions artifacts. Runs on push to the lowbw branches (a workflow_dispatch-only file on a\n"
        "# non-default branch never shows in the Actions tab). Generated from flutter-build.yml.\n")
 open(dst,'w',encoding='utf-8').write(hdr+txt)
+boolkeys = [l for l in txt.splitlines() if l.strip().startswith(('true:', 'false:'))]
+if boolkeys:
+    sys.exit('boolean keys in output:\n' + '\n'.join(boolkeys))
 leftover = [l for l in txt.split('jobs:', 1)[1].splitlines() if '${{' in l and 'inputs.' in l]
 if leftover:
     sys.exit('inputs.* still used after substitution:\n' + '\n'.join(leftover))
