@@ -49,7 +49,11 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
         (CodecFormat::H265, MediaCodec) => (90, 20, 20, 20),
         (CodecFormat::H264, _) => (90, 60, 60, 30),
         (CodecFormat::H265, _) => (90, 60, 60, 30),
-        (CodecFormat::AV1 | CodecFormat::Unknown, _) => return 0,
+        // Low-bandwidth change: AV1 refines a static screen too. At a low bitrate the
+        // last frames of a scroll are coded coarsely (q up to 63); without repeats they stay
+        // blurry until the screen changes again. RUSTDESK_AV1_STATIC_REFRESH=0 turns it off.
+        (CodecFormat::AV1, _) => return av1_static_refresh_frames(),
+        (CodecFormat::Unknown, _) => return 0,
     };
     if quality >= BR_BEST {
         best
@@ -60,6 +64,17 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
     } else {
         low
     }
+}
+
+fn av1_static_refresh_frames() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RUSTDESK_AV1_STATIC_REFRESH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(20)
+            .min(200)
+    })
 }
 
 #[derive(Debug)]
@@ -195,7 +210,6 @@ impl<'a> StaticRefresh<'a> {
             self.hardware_backend,
         ));
         if !self.source.is_monitor()
-            || self.codec_format == CodecFormat::AV1
             || !self.source_ready
             || (self.repeat_failures >= MAX_REPEAT_FAILURES
                 && !matches!(
@@ -548,13 +562,13 @@ mod tests {
     }
 
     #[test]
-    fn cameras_av1_and_missing_frames_are_not_refreshed() {
+    fn cameras_and_missing_frames_are_not_refreshed() {
+        // AV1 monitors are refreshed now (low-bandwidth change), so AV1 is no longer listed.
         let sp = GenericService::new("static-refresh-test".to_owned(), false);
         let recorder = Arc::new(Mutex::new(None));
         let calls = Rc::new(Cell::new(0));
         for (source, codec_format, yuv) in [
             (VideoSource::Camera, CodecFormat::VP9, &[1][..]),
-            (VideoSource::Monitor, CodecFormat::AV1, &[1][..]),
             (VideoSource::Monitor, CodecFormat::VP9, &[][..]),
         ] {
             let mut refresh = new_refresh(source, codec_format, &sp, &recorder, 0, 1, 1);
