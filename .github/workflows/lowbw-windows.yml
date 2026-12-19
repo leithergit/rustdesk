@@ -1,0 +1,280 @@
+# Builds only the Windows x64 Flutter package of this branch, unsigned, as an Actions artifact.
+# Generated from flutter-build.yml (same Flutter 3.24.5 + RustDesk Win7 engine, Rust 1.75).
+name: Low-bandwidth build (Windows x64, Flutter UI, unsigned)
+'on':
+  workflow_dispatch:
+    inputs:
+      upload-artifact:
+        type: boolean
+        default: true
+      upload-tag:
+        type: string
+        default: lowbw
+      publish-update-metadata:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  SCITER_RUST_VERSION: '1.75'
+  RUST_VERSION: '1.75'
+  MAC_RUST_VERSION: '1.81'
+  CARGO_NDK_VERSION: 3.1.2
+  SCITER_ARMV7_CMAKE_VERSION: 3.29.7
+  SCITER_NASM_DEBVERSION: 2.15.05-1
+  LLVM_VERSION: 15.0.6
+  FLUTTER_VERSION: 3.24.5
+  ANDROID_FLUTTER_VERSION: 3.24.5
+  FLUTTER_WINDOWS_ARM_VERSION: 3.44.9
+  FLUTTER_MACOS_ARM_VERSION: 3.44.9
+  FLUTTER_RISCV64_VERSION: 3.44.9
+  FLUTTER_RISCV64_SHA256: a9120fa4a01048bdef438ddc3a2d4b7389662ea98a95db86eeaf10382bc4efcb
+  FLUTTER_RISCV64_ENGINE: 5a2a6a42cce67f965cf540fcecf616faca624aa1
+  FLUTTER_RISCV64_ENGINE_SHA256: a305a700a3edc91511beae6d8e7f48b7bde43ae36dcfc43aadf302ea8b1b7b18
+  FLUTTER_ELINUX_VERSION: 3.16.9
+  TAG_NAME: lowbw
+  VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
+  VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VCPKG_CMAKE_VERSION: 4.3.0
+  ARMV7_VCPKG_COMMIT_ID: 6f29f12e82a8293156836ad81cc9bf5af41fe836
+  VERSION: 1.5.5
+  NDK_VERSION: r28c
+  UPLOAD_ARTIFACT: 'true'
+  PUBLISH_UPDATE_METADATA: 'false'
+  SIGN_BASE_URL: '-2'
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: true
+  build-RustDeskTempTopMostWindow:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+  build-for-windows-flutter:
+    name: ${{ matrix.job.target }}
+    needs:
+    - build-RustDeskTempTopMostWindow
+    - generate-bridge
+    runs-on: ${{ matrix.job.os }}
+    env:
+      MSI_PLATFORM: ${{ matrix.job.arch == 'aarch64' && 'ARM64' || 'x64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - target: x86_64-pc-windows-msvc
+          os: windows-2022
+          arch: x86_64
+          flutter-arch: x64
+          vcpkg-triplet: x64-windows-static
+          build-args: --vram
+    steps:
+    - name: Export GitHub Actions cache environment variables
+      if: ${{ !inputs.upload-artifact }}
+      uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+      with:
+        script: 'core.exportVariable(''ACTIONS_CACHE_URL'', process.env.ACTIONS_CACHE_URL || '''');
+
+          core.exportVariable(''ACTIONS_RUNTIME_TOKEN'', process.env.ACTIONS_RUNTIME_TOKEN || '''');
+
+          '
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+    - name: Restore bridge files
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
+        path: ./
+    - name: Install LLVM and Clang
+      uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+      with:
+        version: ${{ env.LLVM_VERSION }}
+    - name: Ensure unzip is available for Flutter
+      shell: bash
+      run: "if ! command -v unzip >/dev/null; then\n  choco install unzip --yes --no-progress\n  echo \"C:/ProgramData/chocolatey/bin\" >> \"$GITHUB_PATH\"\nfi\n"
+    - name: Install flutter
+      id: flutter
+      uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+      with:
+        channel: stable
+        flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
+        architecture: x64
+    - name: Replace engine with rustdesk custom flutter engine
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      run: 'flutter doctor -v
+
+        flutter precache --windows
+
+        Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+
+        # The `main` release is re-uploaded in place: a new engine needs its hash here.
+
+        if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne ''ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e'') { throw ''windows-x64-release.zip: SHA-256 mismatch''
+        }
+
+        Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+
+        mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+        '
+    - name: Patch flutter
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: bash
+      run: "cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))\ncd $(dirname $(dirname $(which flutter)))\nif [[ \"3.24.5\" == ${{env.FLUTTER_VERSION}}\
+        \ ]]; then\n  git apply flutter_3.24.4_dropdown_menu_enableFilter.diff\nfi\n"
+    - name: Get Flutter packages (lockfile enforced)
+      working-directory: flutter
+      run: flutter pub get --enforce-lockfile
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.SCITER_RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Setup vcpkg with Github Actions binary cache
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: C:\vcpkg
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: ${{ inputs.upload-artifact }}
+    - name: Restore vcpkg binary cache
+      id: vcpkg-cache
+      if: ${{ !inputs.upload-artifact }}
+      uses: ./.github/actions/vcpkg-cache-restore
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Install vcpkg dependencies
+      env:
+        VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+        VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+      run: "if ! $VCPKG_ROOT/vcpkg \\\n  install \\\n  --triplet ${{ matrix.job.vcpkg-triplet }} \\\n  --x-install-root=\"$VCPKG_ROOT/installed\"; then\n  find \"${VCPKG_ROOT}/\" -name \"*.log\" | while\
+        \ read -r _1; do\n    echo \"$_1:\"\n    echo \"======\"\n    cat \"$_1\"\n    echo \"======\"\n    echo \"\"\n  done\n  exit 1\nfi\nhead -n 100 \"${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet\
+        \ }}-rel-out.log\" || true\n"
+      shell: bash
+    - name: Save vcpkg binary cache
+      if: ${{ !inputs.upload-artifact && github.ref == 'refs/heads/master' }}
+      uses: ./.github/actions/vcpkg-cache-save
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Build rustdesk
+      run: "# Windows: build RustDesk\n# --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix\npython3 .\\build.py --portable --flutter --skip-portable-pack --hwcodec\
+        \ ${{ matrix.job.build-args }}\nmv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk\n\n# Download usbmmidd_v2.zip and extract it to ./rustdesk\nInvoke-WebRequest\
+        \ -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip\nif ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51')\
+        \ { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }\nExpand-Archive usbmmidd_v2.zip -DestinationPath .\nRemove-Item -Path usbmmidd_v2\\Win32 -Recurse\nRemove-Item -Path \"usbmmidd_v2\\deviceinstaller64.exe\"\
+        , \"usbmmidd_v2\\deviceinstaller.exe\", \"usbmmidd_v2\\usbmmidd.bat\"\nmv -Force .\\usbmmidd_v2 ./rustdesk\n\n# Download printer driver files and extract them to ./rustdesk\ntry {\n  Invoke-WebRequest\
+        \ -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip\n  Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip\
+        \ -OutFile printer_driver_adapter.zip\n\n  # Check and move the files. The hashes live here, not in a sha256sums file from the\n  # same release, so replacing the release assets cannot also replace\
+        \ what they are checked against.\n  $checksum_driver = 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'\n  $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip\
+        \ -Algorithm SHA256\n  $checksum_adapter = 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'\n  $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256\n\
+        \  if ($checksum_driver -eq $downloadsum_driver.Hash -and $checksum_adapter -eq $downloadsum_adapter.Hash) {\n      Write-Output \"rustdesk_printer_driver_v4-1.4, checksums match, extract the file.\"\
+        \n      Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .\n      mkdir ./rustdesk/drivers\n      mv -Force .\\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver\n\
+        \      Expand-Archive printer_driver_adapter.zip -DestinationPath .\n      mv -Force .\\printer_driver_adapter.dll ./rustdesk\n  } elseif ($checksum_driver -ne $downloadsum_driver.Hash) {\n    \
+        \  # `exit`, not `throw` or Write-Error: the catch below would swallow those and build without the driver.\n      Write-Output \"::error::rustdesk_printer_driver_v4-1.4.zip: SHA-256 mismatch\"\n\
+        \      exit 1\n  } else {\n      Write-Output \"::error::printer_driver_adapter.zip: SHA-256 mismatch\"\n      exit 1\n  }\n} catch {\n    Write-Host \"Ingore the printer driver error.\"\n}\n"
+    - name: Run the Rust tests
+      if: ${{ !inputs.upload-artifact && matrix.job.arch == 'x86_64' }}
+      shell: bash
+      run: '# The build''s own features, so the tests see the code that ships.
+
+        FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
+
+        cargo test --locked --release --lib --features "$FEATURES"
+
+        # Its Windows tests run nowhere else.
+
+        cargo test --locked --release -p clipboard
+
+        '
+    - name: find Runner.res
+      continue-on-error: true
+      shell: bash
+      run: "runner_res=$(find . -name \"Runner.res\");\nif [ \"$runner_res\" == \"\" ]; then\n  echo \"Runner.res: not found\";\nelse\n  echo \"Runner.res: $runner_res\";\n  cp $runner_res ./libs/portable/Runner.res;\n\
+        \  echo \"list ./libs/portable/Runner.res\";\n  ls -l ./libs/portable/Runner.res;\nfi\n"
+    - name: Download RustDeskTempTopMostWindow artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      if: ${{ inputs.upload-artifact }}
+      with:
+        name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
+        path: ./rustdesk
+    - name: Upload unsigned
+      if: env.UPLOAD_ARTIFACT == 'true'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
+        path: rustdesk
+    - name: Build self-extracted executable
+      shell: bash
+      if: env.UPLOAD_ARTIFACT == 'true'
+      run: 'sed -i ''/dpiAware/d'' res/manifest.xml
+
+        pushd ./libs/portable
+
+        pip3 install -r requirements.txt
+
+        python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+
+        popd
+
+        mkdir -p ./SignOutput
+
+        mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
+
+        '
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+      with:
+        msbuild-architecture: ${{ matrix.job.arch == 'aarch64' && 'arm64' || 'x86' }}
+    - name: Build MSI custom actions
+      if: env.UPLOAD_ARTIFACT == 'true'
+      working-directory: res/msi
+      run: 'nuget restore msi.sln
+
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        msbuild CustomActions/CustomActions.vcxproj -p:Configuration=Release -p:Platform=$env:MSI_PLATFORM /p:TargetVersion=Windows10
+
+        '
+    - name: Sign MSI custom actions
+      if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
+      env:
+        BASE_URL: ${{ env.SIGN_BASE_URL }}
+        SECRET_KEY: ${{ secrets.SIGN_SECRET_KEY }}
+      run: python res/job.py sign_files "./res/msi/CustomActions/$env:MSI_PLATFORM/Release" .dll
+    - name: Build msi
+      if: env.UPLOAD_ARTIFACT == 'true'
+      run: 'pushd ./res/msi
+
+        python preprocess.py --arp -d ../../rustdesk
+
+        msbuild Package/Package.wixproj -p:BuildProjectReferences=false -p:Configuration=Release -p:Platform=$env:MSI_PLATFORM /p:TargetVersion=Windows10
+
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+        $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+
+        mv $msi.FullName ../../SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+
+        sha256sum ../../SignOutput/rustdesk-*.msi
+
+        '
+    - name: Verify embedded MSI custom action signatures
+      if: env.UPLOAD_ARTIFACT == 'true' && env.SIGN_BASE_URL != '-2'
+      run: "$packages = @(\n  './SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi'\n  './msi-template/rustdesk-template-${{ matrix.job.arch }}.msi'\n)\n$installer = New-Object -ComObject\
+        \ WindowsInstaller.Installer\nforeach ($msi in $packages) {\n  $database = $installer.OpenDatabase((Resolve-Path -LiteralPath $msi).Path, 0)\n  $view = $database.OpenView(\"SELECT Data FROM Binary\
+        \ WHERE Name = 'Custom_Actions_Dll'\")\n  $view.Execute()\n  $record = $view.Fetch()\n  # ReadStream in byte mode returns one character per byte. Latin1 preserves all 256 values.\n  $bytes = [Text.Encoding]::Latin1.GetBytes($record.ReadStream(1,\
+        \ $record.DataSize(1), 1))\n  $dll = Join-Path $env:RUNNER_TEMP \"$([IO.Path]::GetFileName($msi)).dll\"\n  [IO.File]::WriteAllBytes($dll, $bytes)\n  $signature = Get-AuthenticodeSignature -LiteralPath\
+        \ $dll -ErrorAction Stop\n  if ($signature.Status -ne 'Valid') { throw \"Invalid CustomActions.dll signature in $msi ($($signature.Status))\" }\n}\n"
+    - name: Upload installer and portable exe
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: rustdesk-lowbw-${{ env.VERSION }}-windows-x64
+        path: ./SignOutput
+        if-no-files-found: error
