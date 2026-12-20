@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # Generates .github/workflows/lowbw-build.yml from upstream flutter-build.yml:
 # Windows x64, macOS arm64 (Apple silicon) and Ubuntu x64 Flutter builds, unsigned, as artifacts.
-# usage: gen_build_workflow.py <flutter-build.yml> <out.yml>
+# usage: gen_build_workflow.py <flutter-build.yml> <out.yml> [platforms]
+#   platforms: comma list of windows,macos,linux (default: all three)
 import yaml, sys, copy
 src, dst = sys.argv[1], sys.argv[2]
+platforms = set((sys.argv[3] if len(sys.argv) > 3 else 'windows,macos,linux').split(','))
 # YAML 1.1 reads on/off/yes/no as booleans, which turned the Linux job's matrix key "on"
 # (its runner) into "true:" and broke runs-on; only true/false are booleans here, as in GitHub's parser
 class Loader(yaml.SafeLoader): pass
@@ -65,6 +67,10 @@ jobs = {
  'build-RustDeskTempTopMostWindow': {'uses':'./.github/workflows/third-party-RustDeskTempTopMostWindow.yml',
      'with':{'upload-artifact':True,'target':'windows-2022','configuration':'Release','platform':'x64','target_version':'Windows10'}},
  'build-for-windows-flutter': win, 'build-for-macOS': mac, 'build-rustdesk-linux': lin}
+if 'windows' not in platforms:
+    del jobs['build-for-windows-flutter'], jobs['build-RustDeskTempTopMostWindow']
+if 'macos' not in platforms: del jobs['build-for-macOS']
+if 'linux' not in platforms: del jobs['build-rustdesk-linux']
 out = {'name':'Low-bandwidth build (Windows x64, macOS arm64, Ubuntu; Flutter UI, unsigned)',
  'on': {'push': {'branches': ['lowbw-*']}, 'workflow_dispatch': None},
  'concurrency': {'group':'lowbw-${{ github.ref }}','cancel-in-progress': True},
