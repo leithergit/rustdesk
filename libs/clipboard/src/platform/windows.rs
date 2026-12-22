@@ -655,7 +655,7 @@ pub fn server_clip_file(
             );
         }
         ClipboardFile::FormatList { format_list } => {
-            super::windows_prefetch::clear_conn(conn_id);
+            super::file_prefetch::clear_conn(conn_id);
             log::debug!(
                 "server_format_list called, conn_id {}, format_list: {:?}",
                 conn_id,
@@ -746,7 +746,7 @@ pub fn server_clip_file(
         } => {
             log::debug!("server_file_contents_response called");
             // Low-bandwidth build: read-ahead responses are kept until Explorer reads them.
-            for d in super::windows_prefetch::on_incoming_response(
+            for d in super::file_prefetch::on_incoming_response(
                 conn_id,
                 msg_flags,
                 stream_id,
@@ -768,7 +768,7 @@ pub fn server_clip_file(
             );
         }
         ClipboardFile::TryEmpty => {
-            super::windows_prefetch::clear_conn(conn_id);
+            super::file_prefetch::clear_conn(conn_id);
             log::debug!("empty_clipboard called");
             let ret = empty_clipboard(context, conn_id);
             log::debug!(
@@ -1289,10 +1289,10 @@ extern "C" fn client_file_contents_request(
     };
     log::debug!("client_file_contents_request called, data: {:?}", &data);
     // Low-bandwidth build: answer sequential reads from the read-ahead when possible.
-    match super::windows_prefetch::on_outgoing_request(conn_id, &data) {
-        super::windows_prefetch::OutgoingAction::Send => {}
-        super::windows_prefetch::OutgoingAction::Wait => return 0,
-        super::windows_prefetch::OutgoingAction::Answer(bytes) => {
+    match super::file_prefetch::on_outgoing_request(conn_id, &data) {
+        super::file_prefetch::OutgoingAction::Send => {}
+        super::file_prefetch::OutgoingAction::Wait => return 0,
+        super::file_prefetch::OutgoingAction::Answer(bytes) => {
             if _context.is_null() {
                 return ERROR_INTERNAL_ERROR;
             }

@@ -359,14 +359,23 @@ impl PasteboardContext {
         requested_data: Vec<u8>,
     ) -> Result<(), CliprdrError> {
         log::debug!("handle file contents response");
-        self.tx_paste_task
-            .send(FileContentsResponse {
-                conn_id,
-                msg_flags,
-                stream_id,
-                requested_data,
-            })
-            .ok();
+        // Low-bandwidth build: read-ahead responses stay in `file_prefetch` until the paste task
+        // asks for them; everything else is passed on as before.
+        for d in crate::platform::file_prefetch::on_incoming_response(
+            conn_id,
+            msg_flags,
+            stream_id,
+            requested_data,
+        ) {
+            self.tx_paste_task
+                .send(FileContentsResponse {
+                    conn_id,
+                    msg_flags: d.msg_flags,
+                    stream_id: d.stream_id,
+                    requested_data: d.data,
+                })
+                .ok();
+        }
         Ok(())
     }
 

@@ -1,7 +1,7 @@
 #[cfg(target_os = "windows")]
 pub mod windows;
-#[cfg(target_os = "windows")]
-pub mod windows_prefetch;
+#[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
+pub mod file_prefetch;
 #[cfg(target_os = "windows")]
 pub fn create_cliprdr_context(
     enable_files: bool,
