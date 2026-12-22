@@ -206,6 +206,12 @@ terminfo = "0.8"
 winit = "0.30"
 wayland-client = "0.31"
 xkbcommon-dl = { version = "0.4", features = ["x11"] }
+# Privacy mode. Already built for winit and softbuffer; the optional x11rb 0.12 above serves
+# file copy-paste only.
+drm = "0.12"
+wayland-protocols = { version = "0.32", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb-randr = { package = "x11rb", version = "0.13", features = ["randr"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 # Cargo.lock holds openssl at 0.10.78 / openssl-sys 0.9.114, the last releases that build on
@@ -262,6 +268,9 @@ tungstenite = { git = "https://github.com/rustdesk-org/tungstenite-rs", rev = "e
 webrtc = { git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990ea8342192d7164d3a8cadc48ef083d5b" }
 webrtc-util = { git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990ea8342192d7164d3a8cadc48ef083d5b" }
 webrtc-sctp = { git = "https://github.com/rustdesk-org/webrtc", rev = "e4e17990ea8342192d7164d3a8cadc48ef083d5b" }
+# The published 2.1.2 plus one commit: its event callback panicked, which aborts the process, on a
+# path that is not UTF-8 (NFS or FUSE volumes can hold one) under the paste observer's watch of `/`.
+fsevent = { git = "https://github.com/rustdesk-org/fsevent-rust", rev = "c491027a537da2b968aaaebf670ae533a4230c40" }
 
 [package.metadata.winres]
 LegalCopyright = "Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
