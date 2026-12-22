@@ -22,3 +22,18 @@
 bash .github/lowbw/automerge.sh 1.5.6      # 不推送，只在本地生成 lowbw-1.5.6
 PUSH=1 bash .github/lowbw/automerge.sh     # 最新版本，并推送
 ```
+
+## macOS 签名和公证（可选）
+
+在 Settings → Secrets and variables → Actions 加下面 6 个 Repository secret 后，macOS 包会用 Developer ID 签名、经苹果公证并 staple，用户双击即可打开；发布说明也会自动去掉"打不开怎么办"那一段。没加时照旧用 ad-hoc 签名。
+
+| Secret | 内容 |
+|---|---|
+| `MACOS_P12_BASE64` | "Developer ID Application" 证书连同私钥导出的 .p12，再 `base64 -i cert.p12 \| pbcopy` |
+| `MACOS_P12_PASSWORD` | 导出 .p12 时设的密码 |
+| `MACOS_CODESIGN_IDENTITY` | 证书全名，如 `Developer ID Application: Your Name (TEAMID)`（`security find-identity -v -p codesigning` 可查） |
+| `MACOS_NOTARY_KEY_ID` | App Store Connect API 密钥的 Key ID |
+| `MACOS_NOTARY_ISSUER_ID` | 该页面上的 Issuer ID |
+| `MACOS_NOTARY_KEY_P8_BASE64` | 下载的 AuthKey_XXXX.p8，再 `base64 -i AuthKey_XXXX.p8 \| pbcopy` |
+
+只加前 3 个：签名但不公证，macOS 仍会提示。
