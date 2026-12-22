@@ -846,6 +846,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let client_record = video_qos.record();
     drop(video_qos);
+    // Grayscale is applied to the YUV planes on the CPU, so while it is on, H264/H265 use the
+    // RAM (YUV) hardware encoder instead of GPU texture encoding; see get_encoder_config.
+    let cfg_gray = gray_now();
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
@@ -977,6 +980,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         if Encoder::use_i444(&encoder_cfg) != use_i444 {
             log::info!("switch due to i444 changed");
+            bail!("SWITCH");
+        }
+        #[cfg(feature = "vram")]
+        if matches!(codec_format, CodecFormat::H264 | CodecFormat::H265) && gray_now() != cfg_gray
+        {
+            log::info!("switch due to grayscale changed (texture encoding off while grayscale)");
             bail!("SWITCH");
         }
         #[cfg(all(windows, feature = "vram"))]
@@ -1329,8 +1338,13 @@ fn get_encoder_config(
     let negotiated_codec = Encoder::negotiated_codec();
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
+            // Low-bandwidth build: GPU texture encoding skips the CPU YUV step where grayscale
+            // sets the chroma planes to 128, so colour would still be sent. Use the RAM encoder
+            // while grayscale is on.
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            if gray_now() {
+                log::info!("grayscale on: not using texture (vram) encoding");
+            } else if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,
