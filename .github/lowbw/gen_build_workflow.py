@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Generates .github/workflows/lowbw-build.yml from upstream flutter-build.yml:
-# Windows x64, macOS arm64 (Apple silicon) and Ubuntu x64 Flutter builds, unsigned, as artifacts.
+# Windows x64, macOS arm64 (Apple silicon) and Ubuntu x64 Flutter builds, unsigned, as artifacts,
+# then a lowbw-<version> pre-release on the fork's Releases page with the packages.
 # usage: gen_build_workflow.py <flutter-build.yml> <out.yml> [platforms]
 #   platforms: comma list of windows,macos,linux (default: all three)
 import yaml, sys, copy
@@ -67,10 +68,69 @@ jobs = {
  'build-RustDeskTempTopMostWindow': {'uses':'./.github/workflows/third-party-RustDeskTempTopMostWindow.yml',
      'with':{'upload-artifact':True,'target':'windows-2022','configuration':'Release','platform':'x64','target_version':'Windows10'}},
  'build-for-windows-flutter': win, 'build-for-macOS': mac, 'build-rustdesk-linux': lin}
+# Publish the packages as a pre-release on this fork's Releases page, tag lowbw-<version>.
+# Only branches named ...-<version> publish; the tag has a "lowbw-" prefix so upstream's
+# tag-triggered workflows (flutter-tag.yml, fdroid.yml: [v]x.y.z[-n]) never fire, and tags made
+# with the workflow token start no workflow anyway. A rebuild replaces the release and its tag.
+RELEASE_NOTES = """## RustDesk 低带宽版 $VERSION
+
+基于官方 RustDesk $VERSION，加入：逐帧确认和帧窗口流控（按实测到达速率限码率）、libaom 低码率模式、灰度画面。
+灰度开关在会话窗口的"显示"菜单里："灰度画面（省带宽）"。主控和被控两端都要装这个版本。
+这些安装包没有签名，仅供测试。
+
+### macOS（Apple 芯片）第一次打不开怎么办
+1. 打开 dmg，把 RustDesk 拖进"应用程序"。
+2. 双击打开 RustDesk，被拦时点"完成"。
+3. 打开"系统设置 → 隐私与安全性"，拉到最下面，在 RustDesk 那一行点"仍要打开"，再输入开机密码确认。以后就能正常打开。
+
+如果提示"已损坏，无法打开"，打开"终端"，粘贴下面这行并回车，然后重新打开：
+
+    xattr -cr /Applications/RustDesk.app
+
+### Windows
+SmartScreen 拦截时点"更多信息 → 仍要运行"。
+
+### Ubuntu
+    sudo apt install ./rustdesk-$VERSION-x86_64.deb
+
+---
+
+## RustDesk low-bandwidth build $VERSION
+
+Official RustDesk $VERSION plus per-frame acks with a frame window (bitrate capped by the measured delivery rate), a libaom low-bitrate mode, and a grayscale option (Display menu in the session window, "灰度画面（省带宽）"). Install it on both sides. Unsigned test builds.
+
+**macOS (Apple silicon), first launch:** drag RustDesk to Applications and open it. When macOS blocks it, go to System Settings → Privacy & Security, scroll down, click "Open Anyway" next to RustDesk and confirm. If macOS says the app is damaged, run `xattr -cr /Applications/RustDesk.app` in Terminal and open it again.
+
+**Windows:** if SmartScreen blocks it, click "More info → Run anyway".
+"""
 if 'windows' not in platforms:
     del jobs['build-for-windows-flutter'], jobs['build-RustDeskTempTopMostWindow']
 if 'macos' not in platforms: del jobs['build-for-macOS']
 if 'linux' not in platforms: del jobs['build-rustdesk-linux']
+build_jobs = [k for k in ('build-for-windows-flutter', 'build-for-macOS', 'build-rustdesk-linux') if k in jobs]
+jobs['publish-release'] = {
+ 'name': 'Publish pre-release on this fork', 'needs': build_jobs,
+ 'if': "${{ !cancelled() && contains(needs.*.result, 'success') }}",
+ 'runs-on': 'ubuntu-latest', 'permissions': {'contents': 'write'},
+ 'steps': [
+  {'name': 'Download packages', 'uses': 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c',
+   'with': {'pattern': 'rustdesk-*', 'path': 'dist'}},
+  {'name': 'Publish lowbw-<version> pre-release', 'shell': 'bash',
+   'env': {'GH_TOKEN': '${{ github.token }}', 'GH_REPO': '${{ github.repository }}', 'NOTES': RELEASE_NOTES},
+   'run': ('set -euo pipefail\n'
+     'case "$GITHUB_REF_NAME" in\n'
+     '  *-"$VERSION") ;;\n'
+     '  *) echo "::notice::$GITHUB_REF_NAME does not end in -$VERSION, so nothing is published"; exit 0 ;;\n'
+     'esac\n'
+     'tag="lowbw-$VERSION"\n'
+     "mapfile -t files < <(find dist -type f \\( -name '*.dmg' -o -name '*.deb' -o -name '*.exe' -o -name '*.msi' \\) | sort)\n"
+     '[ ${#files[@]} -gt 0 ] || { echo "::error::no packages were built"; exit 1; }\n'
+     'printf "%s\\n" "${files[@]}"\n'
+     'printf "%s" "$NOTES" | sed "s/\\$VERSION/$VERSION/g" > notes.md\n'
+     'if gh release view "$tag" >/dev/null 2>&1; then gh release delete "$tag" --cleanup-tag --yes; fi\n'
+     'gh release create "$tag" --target "$GITHUB_SHA" --prerelease \\\n'
+     '  --title "RustDesk $VERSION 低带宽版 (lowbw, unsigned)" --notes-file notes.md "${files[@]}"\n'
+     'echo "Published $tag: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"\n')}]}
 out = {'name':'Low-bandwidth build (Windows x64, macOS arm64, Ubuntu; Flutter UI, unsigned)',
  'on': {'push': {'branches': ['lowbw-*']}, 'workflow_dispatch': None},
  'concurrency': {'group':'lowbw-${{ github.ref }}','cancel-in-progress': True},
