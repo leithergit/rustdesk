@@ -1066,7 +1066,13 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
     }
 }
 
+/// Low-bandwidth build: no checks for, downloads or installs of official RustDesk releases.
+pub const LOWBW_DISABLE_OFFICIAL_UPDATES: bool = true;
+
 pub fn check_software_update() {
+    if LOWBW_DISABLE_OFFICIAL_UPDATES {
+        return;
+    }
     if is_custom_client() {
         return;
     }
@@ -1186,6 +1192,15 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
 // Because the url is always `https://api.rustdesk.com/version/latest`.
 #[tokio::main(flavor = "current_thread")]
 pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
+    // Low-bandwidth build: never ask api.rustdesk.com for a newer official release.
+    // Every update path (the update banner, "check for update on startup", the Windows
+    // service's and the macOS LaunchDaemon's silent auto-update, manual checks) goes
+    // through here, so with no update URL nothing is offered, downloaded or installed,
+    // and the official package can't replace this build.
+    if LOWBW_DISABLE_OFFICIAL_UPDATES {
+        clear_software_update_url();
+        return Ok(());
+    }
     let (request, url) =
         hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
     let proxy_conf = Config::get_socks();
