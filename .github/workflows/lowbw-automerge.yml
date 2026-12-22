@@ -31,23 +31,29 @@ jobs:
     if: github.repository != 'rustdesk/rustdesk'
     runs-on: ubuntu-latest
     steps:
+      # Without the token there is nothing to do: warn and stop, without failing the run
+      # (and without opening an issue) every day until the secret is added.
       - name: Check the push token
+        id: token
         env:
           TOKEN: ${{ secrets.LOWBW_PUSH_TOKEN }}
         run: |
           if [ -z "$TOKEN" ]; then
-            echo "Repository secret LOWBW_PUSH_TOKEN is not set." > "$RUNNER_TEMP/report.md"
-            echo "::error::Repository secret LOWBW_PUSH_TOKEN is not set"
-            exit 1
+            echo "::warning::Repository secret LOWBW_PUSH_TOKEN is not set, so the auto-merge is skipped. See the comment at the top of lowbw-automerge.yml."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - if: steps.token.outputs.ok == 'true'
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           fetch-depth: 0
           token: ${{ secrets.LOWBW_PUSH_TOKEN }}
 
       - name: Replay the lowbw commits onto the new release
         id: replay
+        if: steps.token.outputs.ok == 'true'
         env:
           TAG: ${{ inputs.tag }}
         run: |
@@ -60,7 +66,7 @@ jobs:
             bash "$RUNNER_TEMP/automerge.sh" "$TAG"
 
       - name: Open an issue
-        if: failure()
+        if: failure() && steps.replay.conclusion == 'failure'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.replay.outputs.tag }}
@@ -70,9 +76,14 @@ jobs:
           report="$RUNNER_TEMP/report.md"
           [ -s "$report" ] || echo "The auto-merge run failed before it could write a report." > "$report"
           printf '\n\nRun: %s\n' "$RUN_URL" >> "$report"
-          existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          # Issues may be turned off on the fork: then the report stays in the run summary.
+          if ! existing=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty'); then
+            echo "::warning::Could not read issues (are Issues enabled on this repository?). The report is in the run summary."
+            exit 0
+          fi
           if [ -n "$existing" ]; then
-            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file "$report"
+            gh issue comment "$existing" -R "$GITHUB_REPOSITORY" --body-file "$report" || echo "::warning::Could not comment on issue #$existing"
           else
-            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$report"
+            gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body-file "$report" || echo "::warning::Could not open an issue (are Issues enabled on this repository?)"
           fi
