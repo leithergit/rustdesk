@@ -2270,3 +2270,14 @@ mod update_tests {
         std::fs::remove_dir_all(test_dir).unwrap();
     }
 }
+
+/// Low-bandwidth build: puts the displays to sleep, for saving energy (not a screen saver, not a
+/// lock, as long as "require password after the display turns off" is not set). Any input on that
+/// Mac turns them back on.
+pub fn lowbw_turn_off_monitors() {
+    match std::process::Command::new("pmset").arg("displaysleepnow").status() {
+        Ok(s) if s.success() => log::info!("displays put to sleep"),
+        Ok(s) => log::error!("pmset displaysleepnow exited with {}", s),
+        Err(e) => log::error!("failed to run pmset: {}", e),
+    }
+}

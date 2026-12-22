@@ -5113,3 +5113,101 @@ ProcessId=10136
         assert_eq!(pids.len(), 0);
     }
 }
+
+/// Low-bandwidth build: switches ClearType text to standard (grey) font smoothing while someone is
+/// connected and restores it when dropped. ClearType colours the edges of text red and blue, and
+/// 4:2:0 video coding (H264/H265, VP9 and AV1 in their default mode) smears those fringes into
+/// coloured blocks over whole characters. Only the running session is changed (no
+/// SPIF_UPDATEINIFILE), so a crash is undone at the next sign-in.
+pub struct FontSmoothingGuard {
+    old_type: u32,
+}
+
+impl FontSmoothingGuard {
+    pub fn new() -> ResultType<Self> {
+        unsafe {
+            let mut enabled: BOOL = 0;
+            if SystemParametersInfoW(
+                SPI_GETFONTSMOOTHING,
+                0,
+                &mut enabled as *mut BOOL as *mut _,
+                0,
+            ) == 0
+            {
+                bail!("SPI_GETFONTSMOOTHING failed: {}", std::io::Error::last_os_error());
+            }
+            if enabled == 0 {
+                bail!("font smoothing is off");
+            }
+            let mut old_type: UINT = 0;
+            if SystemParametersInfoW(
+                SPI_GETFONTSMOOTHINGTYPE,
+                0,
+                &mut old_type as *mut UINT as *mut _,
+                0,
+            ) == 0
+            {
+                bail!(
+                    "SPI_GETFONTSMOOTHINGTYPE failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            if old_type != FE_FONTSMOOTHINGCLEARTYPE {
+                bail!("font smoothing is not ClearType ({})", old_type);
+            }
+            if SystemParametersInfoW(
+                SPI_SETFONTSMOOTHINGTYPE,
+                0,
+                FE_FONTSMOOTHINGSTANDARD as usize as *mut _,
+                SPIF_SENDCHANGE,
+            ) == 0
+            {
+                bail!(
+                    "SPI_SETFONTSMOOTHINGTYPE failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            log::info!("ClearType switched to standard font smoothing for the session");
+            Ok(Self { old_type })
+        }
+    }
+}
+
+impl Drop for FontSmoothingGuard {
+    fn drop(&mut self) {
+        // No logging here: dropped from a path that must not print.
+        unsafe {
+            SystemParametersInfoW(
+                SPI_SETFONTSMOOTHINGTYPE,
+                0,
+                self.old_type as usize as *mut _,
+                SPIF_SENDCHANGE,
+            );
+        }
+    }
+}
+
+/// Low-bandwidth build: powers the monitors off, for saving energy (not a screen saver, not a
+/// lock). Any mouse or keyboard input on that machine, including input from the controller,
+/// turns them back on. While they are off, Windows usually stops producing new frames, so the
+/// remote view stays on the last picture until they are on again.
+pub fn lowbw_turn_off_monitors() {
+    const MONITOR_OFF: isize = 2;
+    unsafe {
+        // PostMessage, not SendMessage: a hung top-level window must not block us.
+        if PostMessageW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            SC_MONITORPOWER as usize,
+            MONITOR_OFF,
+        ) == 0
+        {
+            log::error!(
+                "turning the monitors off failed: {}",
+                std::io::Error::last_os_error()
+            );
+        } else {
+            log::info!("monitors turned off");
+        }
+    }
+}

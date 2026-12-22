@@ -129,6 +129,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Show remote cursor", "显示远程光标"),
         ("Show quality monitor", "显示质量监测"),
         ("Grayscale (saves bandwidth)", "灰度画面（省带宽）"),
+        ("Turn off remote monitor (save power)", "关闭远程显示器（节能）"),
         ("Disable clipboard", "禁用剪贴板"),
         ("Lock after session end", "会话结束后锁定远程电脑"),
         ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del"),

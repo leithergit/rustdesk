@@ -702,6 +702,8 @@ message OptionMessage {
   BoolOption show_my_cursor = 19;
   // lowbw prototype: controlled side sends luma only (U/V = 128). High number to stay clear of upstream.
   BoolOption video_grayscale = 101;
+  // lowbw build: one-shot request to power off the controlled side's monitors (energy saving).
+  BoolOption lowbw_monitor_off = 102;
 }
 
 message TestDelay {
