@@ -1,21 +1,23 @@
 //! Low-bandwidth build: read-ahead for files pasted through the clipboard.
 //!
-//! Explorer reads a pasted remote file through an `IStream`, and every `Read` becomes one
-//! `FileContentsRequest` that waits for its `FileContentsResponse` before the next one is sent.
-//! On a slow, high-latency link that stop-and-wait pattern caps the copy at one chunk per round
-//! trip, which is why pasting files was much slower than the file transfer window, which keeps
-//! several blocks in flight.
+//! On the pasting side, the system reads a pasted remote file piece by piece (Explorer through an
+//! `IStream` on Windows, the paste task feeding Finder on macOS, the FUSE mount on Linux), and
+//! every read becomes one `FileContentsRequest` that waits for its `FileContentsResponse` before
+//! the next one is sent. On a slow, high-latency link that stop-and-wait pattern caps the copy at
+//! one chunk per round trip, which is why pasting files was much slower than the file transfer
+//! window, which keeps several blocks in flight.
 //!
-//! This module sits on the pasting side, between the C clipboard code and the connection. When
-//! Explorer reads a file sequentially, it asks the peer for the following ranges ahead of time
-//! (with stream ids of its own, which the C code ignores) and answers Explorer's later reads from
-//! what has already arrived. The amount kept in flight follows the measured delivery rate, about
-//! twice the bandwidth-delay product, so the copy fills the link without queueing seconds of data
-//! in front of the video and input on a slow connection.
+//! This module sits between the local reader and the connection. When a file is read
+//! sequentially, it asks the peer for the following ranges ahead of time (with stream ids of its
+//! own, which the reader never sees) and answers the later reads from what has already arrived.
+//! The amount kept in flight follows the measured delivery rate, about twice the
+//! bandwidth-delay product, so the copy fills the link without queueing seconds of data in front
+//! of the video and input on a slow connection.
 //!
 //! The peer needs no change: the read-ahead requests are ordinary range requests. Anything the
 //! module does not recognise (a seek, a different chunk pattern, an error) falls back to the
-//! original one-request-per-read behaviour.
+//! original one-request-per-read behaviour. Readers must use stream ids below
+//! `PREFETCH_STREAM_BASE` for their own requests.
 
 use crate::{send_data, ClipboardFile};
 use hbb_common::log;
@@ -42,7 +44,7 @@ const MAX_WINDOW: u64 = 16 * 1024 * 1024;
 /// interleaved reads).
 const MAX_ENTRIES: usize = 4;
 /// Stream ids used for read-ahead requests. The C code numbers its own streams from 1 upwards.
-const PREFETCH_STREAM_BASE: i32 = 0x4000_0000;
+pub const PREFETCH_STREAM_BASE: i32 = 0x4000_0000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 struct FileKey {
@@ -547,6 +549,31 @@ pub fn on_incoming_response(
         top_up(&mut state, key);
     }
     deliveries
+}
+
+/// Tells the read-ahead a file's size when the reader already knows it from the file list (macOS
+/// and Linux do not send a size request first).
+pub fn note_size(conn_id: i32, have_clip_data_id: bool, clip_data_id: i32, list_index: i32, size: u64) {
+    if !LOWBW_CLIPBOARD_FILE_READ_AHEAD {
+        return;
+    }
+    let key = FileKey {
+        conn_id,
+        have_clip_data_id,
+        clip_data_id,
+        list_index,
+    };
+    let mut state = STATE.lock();
+    state.conns.entry(conn_id).or_insert_with(|| ConnState {
+        meter: RateMeter::new(),
+    });
+    let entry = state.files.entry(key).or_insert_with(FileEntry::new);
+    // A size that is already set is kept (Some(0) also marks a file whose read-ahead was given up).
+    if entry.size.is_none() {
+        entry.size = Some(size);
+    }
+    entry.last_used = Instant::now();
+    evict(&mut state, key);
 }
 
 /// Forgets everything about a connection's pasted files (new clipboard, or the clipboard was

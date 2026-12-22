@@ -1,5 +1,8 @@
 use crate::{
-    platform::unix::{FileDescription, FileType, BLOCK_SIZE},
+    platform::{
+        file_prefetch,
+        unix::{FileDescription, FileType, BLOCK_SIZE},
+    },
     send_data, ClipboardFile, CliprdrError, ProgressPercent,
 };
 use base::fs::join_validated_path;
@@ -23,7 +26,18 @@ use std::{
 const RECV_RETRY_TIMES: usize = 3;
 
 const DOWNLOAD_EXTENSION: &str = "rddownload";
-const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_millis(5_000);
+// Low-bandwidth build: was 5 s, which a single 4 MB block cannot meet below about 7 Mbps. The
+// Windows side waits 30 s for a response too.
+const RECEIVE_WAIT_TIMEOUT: Duration = Duration::from_millis(30_000);
+/// Low-bandwidth build: size of one read of a pasted file. The read-ahead in
+/// `platform::file_prefetch` keeps the following ranges in flight, so small reads no longer cost a
+/// round trip each, and the queue in front of video and input follows the measured bandwidth
+/// instead of a fixed 4 MB.
+const PASTE_READ_SIZE: u64 = if file_prefetch::LOWBW_CLIPBOARD_FILE_READ_AHEAD {
+    256 * 1024
+} else {
+    BLOCK_SIZE as u64
+};
 
 fn create_new_file(path: impl AsRef<Path>) -> std::io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
@@ -136,13 +150,15 @@ impl PasteTask {
             log::error!("Failed to initialize paste task: {}", &error);
             task_handle.on_error(error);
         }
-        if task_handle.is_finished() {
-            task_handle.on_finished();
-        } else {
+        if !task_handle.is_finished() {
             if let Err(e) = task_handle.send_file_contents_request() {
                 log::error!("Failed to send file contents request, error: {}", &e);
                 task_handle.on_error(e);
             }
+        }
+        // The read-ahead can answer a read at once, so the task may finish inside the request.
+        if task_handle.is_finished() {
+            task_handle.on_finished();
         }
         *task_lock = Some(task_handle);
     }
@@ -227,7 +243,9 @@ impl PasteTask {
                                 log::error!("Failed to send file contents request: {}", &e);
                                 task_handle.on_error(e);
                             }
-                        } else {
+                        }
+                        // Checked again: the read-ahead can answer reads at once.
+                        if task_handle.is_finished() {
                             retry_count = 0;
                             task_handle.on_finished();
                         }
@@ -527,6 +545,7 @@ impl PasteTaskHandle {
                 description: "Failed to download all files".to_string(),
             });
         }
+        self.forget_read_ahead();
     }
 
     fn on_error(&mut self, error: CliprdrError) {
@@ -534,7 +553,17 @@ impl PasteTaskHandle {
         self.on_cancelled();
     }
 
+    fn forget_read_ahead(&self) {
+        let mut conns: Vec<i32> = self.files.iter().map(|f| f.conn_id).collect();
+        conns.sort_unstable();
+        conns.dedup();
+        for conn_id in conns {
+            file_prefetch::clear_conn(conn_id);
+        }
+    }
+
     fn on_cancelled(&mut self) {
+        self.forget_read_ahead();
         self.remove_progress_completed();
         self.progress.file_handle = None;
         std::fs::remove_file(&self.progress.download_file_path).ok();
@@ -619,40 +648,57 @@ impl PasteTaskHandle {
     }
 
     fn send_file_contents_request(&mut self) -> Result<(), CliprdrError> {
-        if self.is_finished() {
-            return Ok(());
+        loop {
+            if self.is_finished() {
+                return Ok(());
+            }
+
+            let stream_id = self.progress.list_index;
+            let list_index = self.progress.list_index;
+            let Some(file) = &self.files.get(list_index as usize) else {
+                // unreachable
+                return Err(CliprdrError::InvalidRequest {
+                    description: format!("Invalid file index: {}", list_index),
+                });
+            };
+            let cb_requested = min(PASTE_READ_SIZE, file.size - self.progress.offset);
+            let conn_id = file.conn_id;
+            let clip_data_id = file.clip_data_id;
+            file_prefetch::note_size(conn_id, true, clip_data_id, list_index, file.size);
+
+            let (n_position_high, n_position_low) = (
+                (self.progress.offset >> 32) as i32,
+                (self.progress.offset & (u32::MAX as u64)) as i32,
+            );
+            let request = ClipboardFile::FileContentsRequest {
+                stream_id,
+                list_index,
+                dw_flags: 2,
+                n_position_low,
+                n_position_high,
+                cb_requested: cb_requested as _,
+                have_clip_data_id: true,
+                clip_data_id,
+            };
+            self.progress.last_sent_time = Instant::now();
+            match file_prefetch::on_outgoing_request(conn_id, &request) {
+                file_prefetch::OutgoingAction::Send => {
+                    allow_err!(send_data(conn_id, request));
+                    return Ok(());
+                }
+                // The range is already on its way; its response comes through the channel.
+                file_prefetch::OutgoingAction::Wait => return Ok(()),
+                // Already here: write it and ask for the next range.
+                file_prefetch::OutgoingAction::Answer(data) => {
+                    self.handle_file_contents_response(FileContentsResponse {
+                        conn_id,
+                        msg_flags: 0x01,
+                        stream_id,
+                        requested_data: data,
+                    })?;
+                }
+            }
         }
-
-        let stream_id = self.progress.list_index;
-        let list_index = self.progress.list_index;
-        let Some(file) = &self.files.get(list_index as usize) else {
-            // unreachable
-            return Err(CliprdrError::InvalidRequest {
-                description: format!("Invalid file index: {}", list_index),
-            });
-        };
-        let cb_requested = min(BLOCK_SIZE as u64, file.size - self.progress.offset);
-        let conn_id = file.conn_id;
-        let clip_data_id = file.clip_data_id;
-
-        let (n_position_high, n_position_low) = (
-            (self.progress.offset >> 32) as i32,
-            (self.progress.offset & (u32::MAX as u64)) as i32,
-        );
-        let request = ClipboardFile::FileContentsRequest {
-            stream_id,
-            list_index,
-            dw_flags: 2,
-            n_position_low,
-            n_position_high,
-            cb_requested: cb_requested as _,
-            have_clip_data_id: true,
-            clip_data_id,
-        };
-        allow_err!(send_data(conn_id, request));
-        self.progress.last_sent_time = Instant::now();
-
-        Ok(())
     }
 
     fn handle_file_contents_response(
