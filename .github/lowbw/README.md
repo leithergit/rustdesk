@@ -1,6 +1,6 @@
 # 低带宽分支的自动合并
 
-`lowbw-automerge.yml` 每天跑一次（也可在 Actions 页面手动运行）：
+`lowbw-automerge.yml` 只在 Actions 页面手动运行（每日定时检查已于 2026-12-22 关闭，要恢复就在 `on:` 下加回 `schedule`）：
 
 1. 查官方 rustdesk/rustdesk 最新的版本标签（x.y.z）。
 2. 若 fork 上还没有 `lowbw-<标签>` 分支，就把最新 lowbw 分支上的提交（除 `CI:` 提交外）逐个 cherry-pick 到新标签上。

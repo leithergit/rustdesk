@@ -1,4 +1,9 @@
-# Once a day: when upstream RustDesk has a new release tag (x.y.z), replay the low-bandwidth
+# Run by hand only (Actions -> this workflow -> Run workflow). The daily schedule was
+# turned off at the owner's request on 2026-12-22; to turn it back on, add under "on:":
+#   schedule:
+#     - cron: "23 9 * * *"
+#
+# When upstream RustDesk has a new release tag (x.y.z), replay the low-bandwidth
 # commits onto it as branch lowbw-<tag> and push it. The push starts lowbw-build.yml on that
 # branch (Windows x64, macOS, Ubuntu). On a conflict nothing is pushed and an issue is opened.
 #
@@ -9,8 +14,6 @@
 name: Low-bandwidth auto-merge onto new RustDesk releases
 
 on:
-  schedule:
-    - cron: "23 9 * * *"
   workflow_dispatch:
     inputs:
       tag:
