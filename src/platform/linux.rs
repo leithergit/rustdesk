@@ -3741,3 +3741,18 @@ pub fn has_gnome_shortcuts_inhibitor_permission() -> bool {
         }
     }
 }
+
+/// Low-bandwidth build: powers the monitors off through DPMS, for saving energy (not a screen
+/// saver, not a lock). X11 only; any input on that machine, including the controller's, turns
+/// them back on.
+pub fn lowbw_turn_off_monitors() {
+    if !is_x11() {
+        log::info!("turning the monitors off is not supported on Wayland");
+        return;
+    }
+    match Command::new("xset").args(["dpms", "force", "off"]).status() {
+        Ok(s) if s.success() => log::info!("monitors turned off"),
+        Ok(s) => log::error!("xset dpms force off exited with {}", s),
+        Err(e) => log::error!("failed to run xset: {}", e),
+    }
+}

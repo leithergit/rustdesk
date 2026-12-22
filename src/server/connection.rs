@@ -260,6 +260,17 @@ fn should_use_terminal_os_login_scope(is_terminal: bool, os_login_username: &str
 lazy_static::lazy_static! {
     static ref WALLPAPER_REMOVER: Arc<Mutex<Option<WallPaperRemover>>> = Default::default();
 }
+#[cfg(target_os = "windows")]
+lazy_static::lazy_static! {
+    static ref FONT_SMOOTHING_GUARD: Arc<Mutex<Option<crate::platform::FontSmoothingGuard>>> =
+        Default::default();
+}
+/// Low-bandwidth build: set after the controller turned the monitors off. Plain mouse moves are
+/// then not injected, so the controller's pointer passing over the view does not wake the
+/// monitors at once; a click, the wheel or a key does, and clears it.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static LOWBW_MONITOR_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
@@ -2519,6 +2530,18 @@ impl Connection<'_> {
 
     fn on_remote_authorized(&self) {
         self.update_codec_on_login();
+        // Low-bandwidth build: ClearType draws coloured fringes on text, which 4:2:0 video turns
+        // into coloured blocks; standard (grey) smoothing while someone is connected avoids it.
+        #[cfg(target_os = "windows")]
+        if Config::get_option("lowbw-standard-font-smoothing") != "N" {
+            let mut guard = FONT_SMOOTHING_GUARD.lock().unwrap();
+            if guard.is_none() {
+                match crate::platform::FontSmoothingGuard::new() {
+                    Ok(g) => *guard = Some(g),
+                    Err(e) => log::info!("font smoothing unchanged: {:?}", e),
+                }
+            }
+        }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if config::option2bool(
             "allow-remove-wallpaper",
@@ -3434,6 +3457,15 @@ impl Connection<'_> {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        if LOWBW_MONITOR_OFF.load(Ordering::SeqCst) {
+                            let t = me.mask & crate::input::MOUSE_TYPE_MASK;
+                            if t == crate::input::MOUSE_TYPE_MOVE
+                                || t == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                            {
+                                return true;
+                            }
+                            LOWBW_MONITOR_OFF.store(false, Ordering::SeqCst);
+                        }
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -3573,6 +3605,7 @@ impl Connection<'_> {
                         return true;
                     }
                     if self.peer_keyboard_enabled() {
+                        LOWBW_MONITOR_OFF.store(false, Ordering::SeqCst);
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
 
@@ -5358,6 +5391,20 @@ impl Connection<'_> {
                 let on = q == BoolOption::Yes;
                 log::info!("VFLOW gray requested by peer c={} on={}", self.inner.id, on);
                 video_service::set_conn_gray(self.inner.id, on);
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if o.lowbw_monitor_off.enum_value() == Ok(BoolOption::Yes) {
+            if self.peer_keyboard_enabled() && !self.is_authed_view_camera_conn() {
+                log::info!("peer c={} asked to turn the monitors off", self.inner.id);
+                LOWBW_MONITOR_OFF.store(true, Ordering::SeqCst);
+                std::thread::spawn(|| {
+                    // Let the controller's menu click settle before the monitors go off.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    crate::platform::lowbw_turn_off_monitors();
+                });
+            } else {
+                log::info!("monitor off ignored: no keyboard permission");
             }
         }
         if let Ok(q) = o.disable_audio.enum_value() {
@@ -7234,6 +7281,10 @@ extern "C" fn connection_shutdown_hook() {
     {
         *WALLPAPER_REMOVER.lock().unwrap() = None;
     }
+    #[cfg(target_os = "windows")]
+    {
+        *FONT_SMOOTHING_GUARD.lock().unwrap() = None;
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -7541,6 +7592,10 @@ mod raii {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    *FONT_SMOOTHING_GUARD.lock().unwrap() = None;
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();

@@ -3354,6 +3354,9 @@ impl LoginConfigHandler {
             }
             self.config.options = config.options.clone();
             option.video_grayscale = (if on { BoolOption::Yes } else { BoolOption::No }).into();
+        } else if name == "lowbw-monitor-off" {
+            // One-shot action, nothing to remember.
+            option.lowbw_monitor_off = BoolOption::Yes.into();
         } else if name == "show-my-cursor" {
             config.show_my_cursor.v = !config.show_my_cursor.v;
             option.show_my_cursor = if config.show_my_cursor.v {

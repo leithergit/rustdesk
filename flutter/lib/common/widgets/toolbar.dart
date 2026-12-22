@@ -686,6 +686,20 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
           actionId: kShortcutActionInsertLock),
     );
   }
+  // lowbw build: power off the remote monitors (energy saving, not lock or screen saver)
+  if (isDefaultConn &&
+      !ffiModel.viewOnly &&
+      ffi.ffiModel.keyboard &&
+      (pi.platform == kPeerPlatformLinux ||
+          pi.platform == kPeerPlatformWindows ||
+          pi.platform == kPeerPlatformMacOS)) {
+    v.add(
+      TTextMenu(
+          child: Text(translate('Turn off remote monitor (save power)')),
+          onPressed: () => bind.sessionToggleOption(
+              sessionId: sessionId, value: 'lowbw-monitor-off')),
+    );
+  }
   // blockUserInput
   if (isDefaultConn &&
       ffi.ffiModel.keyboard &&
