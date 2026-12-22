@@ -204,9 +204,21 @@ jobs:
         cargo test --locked --release -p clipboard --features unix-file-copy-paste
 
         '
-    - name: Ad-hoc sign RustDesk.app (unsigned build)
-      run: "APP=./flutter/build/macos/Build/Products/Release/RustDesk.app\nif [ -f ./.github/scripts/sign-macos-app.sh ]; then\n  bash ./.github/scripts/sign-macos-app.sh \"$APP\" - ./flutter/macos/Runner/Release.entitlements\n\
-        else\n  codesign --force --deep --options runtime --sign - --entitlements ./flutter/macos/Runner/Release.entitlements \"$APP\"\n  codesign --verify --deep --strict --verbose=2 \"$APP\"\nfi\n"
+    - name: Sign RustDesk.app (Developer ID if the secrets are set, else ad-hoc)
+      shell: bash
+      env:
+        P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+        P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+        CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+      run: "set -euo pipefail\nAPP=./flutter/build/macos/Build/Products/Release/RustDesk.app\nENT=./flutter/macos/Runner/Release.entitlements\nif [ -n \"$P12_BASE64\" ] && [ -n \"$P12_PASSWORD\" ] && [\
+        \ -n \"$CODESIGN_IDENTITY\" ]; then\n  KEYCHAIN=\"$RUNNER_TEMP/lowbw-signing.keychain-db\"\n  KC_PASS=\"$(openssl rand -hex 24)\"\n  security create-keychain -p \"$KC_PASS\" \"$KEYCHAIN\"\n  security\
+        \ set-keychain-settings -lut 21600 \"$KEYCHAIN\"\n  security unlock-keychain -p \"$KC_PASS\" \"$KEYCHAIN\"\n  printf \"%s\" \"$P12_BASE64\" | base64 --decode > \"$RUNNER_TEMP/cert.p12\"\n  security\
+        \ import \"$RUNNER_TEMP/cert.p12\" -k \"$KEYCHAIN\" -P \"$P12_PASSWORD\" -T /usr/bin/codesign\n  rm -f \"$RUNNER_TEMP/cert.p12\"\n  security set-key-partition-list -S apple-tool:,apple:,codesign:\
+        \ -s -k \"$KC_PASS\" \"$KEYCHAIN\" >/dev/null\n  security list-keychains -d user -s \"$KEYCHAIN\" $(security list-keychains -d user | tr -d '\"')\n  security find-identity -v -p codesigning \"$KEYCHAIN\"\
+        \n  IDENTITY=\"$CODESIGN_IDENTITY\"\n  echo \"MAC_SIGNED=1\" >> \"$GITHUB_ENV\"\nelse\n  echo \"::notice::MACOS_P12_BASE64 / MACOS_P12_PASSWORD / MACOS_CODESIGN_IDENTITY not set, signing ad-hoc\
+        \ (users have to allow the app in Privacy & Security)\"\n  IDENTITY=-\nfi\nif [ -f ./.github/scripts/sign-macos-app.sh ]; then\n  bash ./.github/scripts/sign-macos-app.sh \"$APP\" \"$IDENTITY\"\
+        \ \"$ENT\"\nelse\n  ts=; [ \"$IDENTITY\" = - ] || ts=--timestamp\n  codesign --force --deep --options runtime $ts --sign \"$IDENTITY\" --entitlements \"$ENT\" \"$APP\"\n  codesign --verify --deep\
+        \ --strict --verbose=2 \"$APP\"\nfi\n"
     - name: create unsigned dmg
       if: env.UPLOAD_ARTIFACT == 'true'
       run: 'CREATE_DMG="$(command -v create-dmg)"
@@ -216,6 +228,27 @@ jobs:
         sed -i -e ''s/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/'' "$CREATE_DMG"
 
         create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+
+        '
+    - name: Sign, notarize and staple the dmg (when the secrets are set)
+      shell: bash
+      if: env.UPLOAD_ARTIFACT == 'true'
+      env:
+        CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+        NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        NOTARY_KEY_P8_BASE64: ${{ secrets.MACOS_NOTARY_KEY_P8_BASE64 }}
+      run: "set -euo pipefail\nDMG=\"rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg\"\nif [ \"${MAC_SIGNED:-0}\" != 1 ]; then echo \"ad-hoc build, dmg left as is\"; exit 0; fi\ncodesign --force\
+        \ --timestamp --sign \"$CODESIGN_IDENTITY\" \"$DMG\"\nif [ -z \"$NOTARY_KEY_ID\" ] || [ -z \"$NOTARY_ISSUER_ID\" ] || [ -z \"$NOTARY_KEY_P8_BASE64\" ]; then\n  echo \"::warning::MACOS_NOTARY_KEY_ID\
+        \ / MACOS_NOTARY_ISSUER_ID / MACOS_NOTARY_KEY_P8_BASE64 not set: the dmg is signed but not notarized, so macOS still asks users to allow it\"\n  exit 0\nfi\nKEY=\"$RUNNER_TEMP/AuthKey_$NOTARY_KEY_ID.p8\"\
+        \nprintf \"%s\" \"$NOTARY_KEY_P8_BASE64\" | base64 --decode > \"$KEY\"\nxcrun notarytool submit \"$DMG\" --key \"$KEY\" --key-id \"$NOTARY_KEY_ID\" --issuer \"$NOTARY_ISSUER_ID\" --wait --timeout\
+        \ 60m | tee notary.log\nrm -f \"$KEY\"\ngrep -q \"status: Accepted\" notary.log || { echo \"::error::notarization was not accepted, see the log above (xcrun notarytool log <id> shows why)\"; exit\
+        \ 1; }\nxcrun stapler staple \"$DMG\"\nxcrun stapler validate \"$DMG\"\nspctl --assess --type open --context context:primary-signature --verbose=2 \"$DMG\"\necho \"MAC_NOTARIZED=1\" >> \"$GITHUB_ENV\"\
+        \n"
+    - name: Record whether the dmg is notarized
+      id: mac_flag
+      shell: bash
+      run: 'echo "notarized=${MAC_NOTARIZED:-0}" >> "$GITHUB_OUTPUT"
 
         '
     - name: Upload unsigned macOS app
@@ -231,6 +264,8 @@ jobs:
         VERSION: ${{ env.VERSION }}
         ARCH: ${{ matrix.job.arch }}
       run: "if [ -f \"rustdesk-${VERSION}.dmg\" ]; then\n    mv \"rustdesk-${VERSION}.dmg\" \"rustdesk-${VERSION}-${ARCH}.dmg\"\nfi\ntest -f \"rustdesk-${VERSION}-${ARCH}.dmg\"\n"
+    outputs:
+      notarized: ${{ steps.mac_flag.outputs.notarized }}
   build-rustdesk-linux:
     needs:
     - generate-bridge
@@ -437,15 +472,23 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
-        NOTES: "## RustDesk 低带宽版 $VERSION\n\n基于官方 RustDesk $VERSION，加入：逐帧确认和帧窗口流控（按实测到达速率限码率）、libaom 低码率模式、灰度画面。\n灰度开关在会话窗口的\"显示\"菜单里：\"灰度画面（省带宽）\"。主控和被控两端都要装这个版本。\n这些安装包没有签名，仅供测试。\n\n### macOS（Apple 芯片）第一次打不开怎么办\n\
-          1. 打开 dmg，把 RustDesk 拖进\"应用程序\"。\n2. 双击打开 RustDesk，被拦时点\"完成\"。\n3. 打开\"系统设置 → 隐私与安全性\"，拉到最下面，在 RustDesk 那一行点\"仍要打开\"，再输入开机密码确认。以后就能正常打开。\n\n如果提示\"已损坏，无法打开\"，打开\"终端\"，粘贴下面这行并回车，然后重新打开：\n\n    xattr\
-          \ -cr /Applications/RustDesk.app\n\n### Windows\nSmartScreen 拦截时点\"更多信息 → 仍要运行\"。\n\n### Ubuntu\n    sudo apt install ./rustdesk-$VERSION-x86_64.deb\n\n---\n\n## RustDesk low-bandwidth build $VERSION\n\
-          \nOfficial RustDesk $VERSION plus per-frame acks with a frame window (bitrate capped by the measured delivery rate), a libaom low-bitrate mode, and a grayscale option (Display menu in the session\
-          \ window, \"灰度画面（省带宽）\"). Install it on both sides. Unsigned test builds.\n\n**macOS (Apple silicon), first launch:** drag RustDesk to Applications and open it. When macOS blocks it, go to System\
-          \ Settings → Privacy & Security, scroll down, click \"Open Anyway\" next to RustDesk and confirm. If macOS says the app is damaged, run `xattr -cr /Applications/RustDesk.app` in Terminal and open\
-          \ it again.\n\n**Windows:** if SmartScreen blocks it, click \"More info → Run anyway\".\n"
+        NOTES: "## RustDesk 低带宽版 $VERSION\n\n基于官方 RustDesk $VERSION，加入：逐帧确认和帧窗口流控（按实测到达速率限码率）、libaom 低码率模式、灰度画面。\n灰度开关在会话窗口的\"显示\"菜单里：\"灰度画面（省带宽）\"。主控和被控两端都要装这个版本。\n$SIGN_CN\n\n$MAC_CN\n### Windows\nSmartScreen\
+          \ 拦截时点\"更多信息 → 仍要运行\"。\n\n### Ubuntu\n    sudo apt install ./rustdesk-$VERSION-x86_64.deb\n\n---\n\n## RustDesk low-bandwidth build $VERSION\n\nOfficial RustDesk $VERSION plus per-frame acks with\
+          \ a frame window (bitrate capped by the measured delivery rate), a libaom low-bitrate mode, and a grayscale option (Display menu in the session window, \"灰度画面（省带宽）\"). Install it on both sides.\
+          \ $SIGN_EN\n\n$MAC_EN\n**Windows:** if SmartScreen blocks it, click \"More info → Run anyway\".\n"
+        MAC_CN_UNSIGNED: "### macOS（Apple 芯片）第一次打不开怎么办\n1. 打开 dmg，把 RustDesk 拖进\"应用程序\"。\n2. 双击打开 RustDesk，被拦时点\"完成\"。\n3. 打开\"系统设置 → 隐私与安全性\"，拉到最下面，在 RustDesk 那一行点\"仍要打开\"，再输入开机密码确认。以后就能正常打开。\n\n如果提示\"\
+          已损坏，无法打开\"，打开\"终端\"，粘贴下面这行并回车，然后重新打开：\n\n    xattr -cr /Applications/RustDesk.app\n"
+        MAC_EN_UNSIGNED: '**macOS (Apple silicon), first launch:** drag RustDesk to Applications and open it. When macOS blocks it, go to System Settings → Privacy & Security, scroll down, click "Open Anyway"
+          next to RustDesk and confirm. If macOS says the app is damaged, run `xattr -cr /Applications/RustDesk.app` in Terminal and open it again.
+
+          '
+        MAC_NOTARIZED: ${{ needs.build-for-macOS.outputs.notarized || '0' }}
       run: "set -euo pipefail\ncase \"$GITHUB_REF_NAME\" in\n  *-\"$VERSION\") ;;\n  *) echo \"::notice::$GITHUB_REF_NAME does not end in -$VERSION, so nothing is published\"; exit 0 ;;\nesac\ntag=\"lowbw-$VERSION\"\
         \nmapfile -t files < <(find dist -type f \\( -name '*.dmg' -o -name '*.deb' -o -name '*.exe' -o -name '*.msi' \\) | sort)\n[ ${#files[@]} -gt 0 ] || { echo \"::error::no packages were built\"; exit\
-        \ 1; }\nprintf \"%s\\n\" \"${files[@]}\"\nprintf \"%s\" \"$NOTES\" | sed \"s/\\$VERSION/$VERSION/g\" > notes.md\nif gh release view \"$tag\" >/dev/null 2>&1; then gh release delete \"$tag\" --cleanup-tag\
-        \ --yes; fi\ngh release create \"$tag\" --target \"$GITHUB_SHA\" --prerelease \\\n  --title \"RustDesk $VERSION 低带宽版 (lowbw, unsigned)\" --notes-file notes.md \"${files[@]}\"\necho \"Published $tag:\
-        \ $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag\" >> \"$GITHUB_STEP_SUMMARY\"\n"
+        \ 1; }\nprintf \"%s\\n\" \"${files[@]}\"\npython3 - <<'PY' > notes.md\nimport os\ne = os.environ\nif e.get(\"MAC_NOTARIZED\") == \"1\":\n    sign_cn = \"macOS 包已用 Developer ID 签名并经苹果公证，双击即可打开；Windows\
+        \ 和 Ubuntu 包未签名，仅供测试。\"\n    sign_en = \"The macOS package is signed with a Developer ID and notarized by Apple; the Windows and Ubuntu packages are unsigned test builds.\"\n    mac_cn = \"### macOS（Apple\
+        \ 芯片）\\n打开 dmg，把 RustDesk 拖进\\u201c应用程序\\u201d，双击打开即可。\\n\"\n    mac_en = \"**macOS (Apple silicon):** open the dmg, drag RustDesk to Applications and open it.\\n\"\nelse:\n    sign_cn, sign_en\
+        \ = \"这些安装包没有签名，仅供测试。\", \"Unsigned test builds.\"\n    mac_cn, mac_en = e[\"MAC_CN_UNSIGNED\"], e[\"MAC_EN_UNSIGNED\"]\nmac_cn, mac_en = mac_cn.rstrip(\"\\n\") + \"\\n\", mac_en.rstrip(\"\\n\"\
+        ) + \"\\n\"\nn = e[\"NOTES\"].replace(\"$SIGN_CN\", sign_cn).replace(\"$SIGN_EN\", sign_en)\nn = n.replace(\"$MAC_CN\", mac_cn).replace(\"$MAC_EN\", mac_en).replace(\"$VERSION\", e[\"VERSION\"])\n\
+        print(n, end=\"\")\nPY\nif gh release view \"$tag\" >/dev/null 2>&1; then gh release delete \"$tag\" --cleanup-tag --yes; fi\ngh release create \"$tag\" --target \"$GITHUB_SHA\" --prerelease \\\n\
+        \  --title \"RustDesk $VERSION 低带宽版 (lowbw)\" --notes-file notes.md \"${files[@]}\"\necho \"Published $tag: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag\" >> \"$GITHUB_STEP_SUMMARY\"\n"
