@@ -693,12 +693,48 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       (pi.platform == kPeerPlatformLinux ||
           pi.platform == kPeerPlatformWindows ||
           pi.platform == kPeerPlatformMacOS)) {
-    v.add(
-      TTextMenu(
-          child: Text(translate('Turn off remote monitor (save power)')),
-          onPressed: () => bind.sessionToggleOption(
-              sessionId: sessionId, value: 'lowbw-monitor-off')),
-    );
+    // On a Windows peer that offers privacy mode 2, reuse it: the IDD virtual
+    // display becomes the only display and the physical panels are detached,
+    // so they stay dark whatever the controller does and nothing has to keep
+    // sending monitor-off. Needs an installed RustDesk (service running) on
+    // Windows 10 2004 or later. Otherwise fall back to monitor power off.
+    const vdImpl = 'privacy_mode_impl_virtual_display';
+    final vdImpls = pi.platformAdditions[
+        kPlatformAdditionsSupportedPrivacyModeImpl] as List<dynamic>?;
+    final vdOffered = pi.platform == kPeerPlatformWindows &&
+        perms['privacy_mode'] != false &&
+        vdImpls != null &&
+        vdImpls.any((e) => e is List && e.isNotEmpty && e[0] == vdImpl);
+    final pmState = PrivacyModeState.find(id);
+    if (vdOffered && pmState.value == vdImpl) {
+      v.add(
+        TTextMenu(
+            child: Text(translate('Turn remote monitor back on')),
+            onPressed: () {
+              togglePrivacyModeTime = DateTime.now();
+              bind.sessionTogglePrivacyMode(
+                  sessionId: sessionId, implKey: vdImpl, on: false);
+            }),
+      );
+    } else {
+      v.add(
+        TTextMenu(
+            child: Text(translate('Turn off remote monitor (save power)')),
+            onPressed: () {
+              if (vdOffered &&
+                  pmState.isEmpty &&
+                  (pi.currentDisplay == 0 ||
+                      bind.sessionIsMultiUiSession(sessionId: sessionId))) {
+                togglePrivacyModeTime = DateTime.now();
+                bind.sessionTogglePrivacyMode(
+                    sessionId: sessionId, implKey: vdImpl, on: true);
+              } else {
+                bind.sessionToggleOption(
+                    sessionId: sessionId, value: 'lowbw-monitor-off');
+              }
+            }),
+      );
+    }
   }
   // blockUserInput
   if (isDefaultConn &&
