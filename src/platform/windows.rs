@@ -256,7 +256,7 @@ impl Drop for IconInfo {
 // https://github.com/TigerVNC/tigervnc/blob/master/win/rfb_win32/DeviceFrameBuffer.cxx
 pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
     unsafe {
-        let mut ii = IconInfo::new(hcursor as _)?;
+        let mut ii = IconInfo::new(lowbw_real_cursor(hcursor) as _)?;
         let bm_mask = get_bitmap(ii.0.hbmMask)?;
         let mut width = bm_mask.bmWidth;
         let mut height = if ii.is_color() {
@@ -5319,4 +5319,135 @@ pub fn lowbw_keep_monitors_off_stop() {
 
 fn lowbw_turn_off_monitors_quiet() {
     lowbw_monitor_power_off();
+}
+
+/// Low-bandwidth build: the Amyuni virtual display used by privacy mode 2
+/// has no hardware cursor, so Windows draws the pointer into the captured
+/// frames and the controller sees it a frame late next to its own pointer.
+/// While privacy mode 2 is on, the standard system cursors are swapped for a
+/// transparent one, so the frames carry no pointer. Copies of the real
+/// cursors are kept, `get_cursor_data` sends those to the controller, and
+/// they are put back when privacy mode 2 ends. Nobody sees the local screen
+/// in privacy mode 2, so the local user loses nothing.
+const LOWBW_CURSOR_IDS: [u32; 14] = [
+    32512, // OCR_NORMAL
+    32513, // OCR_IBEAM
+    32514, // OCR_WAIT
+    32515, // OCR_CROSS
+    32516, // OCR_UP
+    32642, // OCR_SIZENWSE
+    32643, // OCR_SIZENESW
+    32644, // OCR_SIZEWE
+    32645, // OCR_SIZENS
+    32646, // OCR_SIZEALL
+    32648, // OCR_NO
+    32649, // OCR_HAND
+    32650, // OCR_APPSTARTING
+    32651, // OCR_HELP
+];
+const LOWBW_OPTION_CURSORS_HIDDEN: &str = "lowbw-cursors-hidden";
+
+lazy_static::lazy_static! {
+    /// (cursor id, system cursor handle, copy of the real cursor)
+    static ref LOWBW_CURSOR_COPIES: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+}
+
+fn lowbw_transparent_cursor() -> HCURSOR {
+    let and_plane = [0xFFu8; 32 * 32 / 8];
+    let xor_plane = [0u8; 32 * 32 / 8];
+    unsafe {
+        CreateCursor(
+            winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null()),
+            0,
+            0,
+            32,
+            32,
+            and_plane.as_ptr() as _,
+            xor_plane.as_ptr() as _,
+        )
+    }
+}
+
+/// Swap the standard system cursors for a transparent one. Safe to call twice.
+pub fn lowbw_hide_system_cursors() {
+    let mut copies = LOWBW_CURSOR_COPIES.lock().unwrap();
+    if !copies.is_empty() {
+        return;
+    }
+    Config::set_option(LOWBW_OPTION_CURSORS_HIDDEN.to_owned(), "Y".to_owned());
+    for id in LOWBW_CURSOR_IDS {
+        unsafe {
+            let system = LoadCursorW(std::ptr::null_mut(), id as usize as _);
+            if system.is_null() {
+                continue;
+            }
+            let copy = CopyIcon(system as _);
+            if copy.is_null() {
+                continue;
+            }
+            let transparent = lowbw_transparent_cursor();
+            if transparent.is_null() {
+                DestroyIcon(copy);
+                continue;
+            }
+            if SetSystemCursor(transparent, id) == FALSE {
+                DestroyCursor(transparent);
+                DestroyIcon(copy);
+                continue;
+            }
+            copies.push((id, system as u64, copy as u64));
+        }
+    }
+    log::info!("LOWBW cursor: hid {} system cursors", copies.len());
+}
+
+/// Put the real system cursors back.
+pub fn lowbw_restore_system_cursors() {
+    let mut copies = LOWBW_CURSOR_COPIES.lock().unwrap();
+    if copies.is_empty() {
+        return;
+    }
+    let mut restored = 0;
+    for (id, _, copy) in copies.drain(..) {
+        unsafe {
+            // SetSystemCursor takes ownership of the handle it is given.
+            let again = CopyIcon(copy as _);
+            if !again.is_null() && SetSystemCursor(again as _, id) != FALSE {
+                restored += 1;
+            } else if !again.is_null() {
+                DestroyIcon(again);
+            }
+            DestroyIcon(copy as _);
+        }
+    }
+    if restored < LOWBW_CURSOR_IDS.len() {
+        // Some could not be put back one by one; reload the whole scheme.
+        unsafe {
+            SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);
+        }
+    }
+    Config::set_option(LOWBW_OPTION_CURSORS_HIDDEN.to_owned(), "".to_owned());
+    log::info!("LOWBW cursor: restored {} system cursors", restored);
+}
+
+/// At service start: if an earlier run hid the cursors and ended without
+/// putting them back, reload the cursor scheme from the registry.
+pub fn lowbw_restore_system_cursors_after_crash() {
+    if Config::get_option(LOWBW_OPTION_CURSORS_HIDDEN) == "Y" {
+        unsafe {
+            SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);
+        }
+        Config::set_option(LOWBW_OPTION_CURSORS_HIDDEN.to_owned(), "".to_owned());
+        log::info!("LOWBW cursor: reloaded system cursors left hidden by an earlier run");
+    }
+}
+
+/// The real cursor to send to the controller for a hidden system cursor.
+fn lowbw_real_cursor(hcursor: u64) -> u64 {
+    LOWBW_CURSOR_COPIES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(_, system, _)| *system == hcursor)
+        .map_or(hcursor, |(_, _, copy)| *copy)
 }
