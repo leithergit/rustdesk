@@ -5185,26 +5185,48 @@ impl Drop for FontSmoothingGuard {
 
 /// Low-bandwidth build: powers the monitors off, for saving energy (not a screen saver, not a
 /// lock). Any mouse or keyboard input on that machine, including input from the controller,
-/// turns them back on; `lowbw_keep_monitors_off_start` turns them off again after the
-/// controller's input. Screen capture keeps running while they are off.
+/// turns them back on; `lowbw_keep_monitors_off_start` turns them off again once the
+/// controller pauses. Screen capture keeps running while they are off.
+///
+/// The request goes to one hidden window of our own and is handled at once. It is not posted
+/// to HWND_BROADCAST: every top-level window queues a posted broadcast, and windows that are
+/// slow or suspended handle their copies much later, so a few posts kept turning a laptop
+/// panel off again for a long time after the session ended, against any local input.
 pub fn lowbw_turn_off_monitors() {
+    if lowbw_monitor_power_off() {
+        log::info!("monitors turned off");
+    } else {
+        log::error!(
+            "turning the monitors off failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+fn lowbw_monitor_power_off() -> bool {
     const MONITOR_OFF: isize = 2;
     unsafe {
-        // PostMessage, not SendMessage: a hung top-level window must not block us.
-        if PostMessageW(
-            HWND_BROADCAST,
-            WM_SYSCOMMAND,
-            SC_MONITORPOWER as usize,
-            MONITOR_OFF,
-        ) == 0
-        {
-            log::error!(
-                "turning the monitors off failed: {}",
-                std::io::Error::last_os_error()
-            );
-        } else {
-            log::info!("monitors turned off");
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return false;
         }
+        DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_MONITORPOWER as usize, MONITOR_OFF);
+        DestroyWindow(hwnd);
+        true
     }
 }
 
@@ -5214,9 +5236,10 @@ static LOWBW_INJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// GetTickCount() of the controller's latest injected input.
 static LOWBW_LAST_INJECT_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Low-bandwidth build: turns the monitors off and keeps them off while the controller works.
-/// Windows treats injected input as a user at the machine and powers the monitors on, so after
-/// each burst of the controller's input they are sent the power-off again, at most every 100 ms.
+/// Low-bandwidth build: turns the monitors off, and off again whenever the controller has been
+/// idle for `LOWBW_REOFF_IDLE`. Windows treats injected input as a user at the machine and
+/// powers the monitors on, so they are on while the controller works; sending the power-off
+/// during that work makes laptop panels blink, which is why it waits for a pause.
 /// The mode ends when someone uses the machine's own mouse or keyboard (their input is left to
 /// wake the monitors), or when `lowbw_keep_monitors_off_stop` is called.
 pub fn lowbw_keep_monitors_off_start() {
@@ -5230,22 +5253,34 @@ pub fn lowbw_keep_monitors_off_start() {
     }
     std::thread::spawn(|| {
         use std::sync::atomic::Ordering::SeqCst;
+        const LOWBW_REOFF_IDLE: u32 = 5000;
         // Let the controller's menu click settle before the monitors go off.
         std::thread::sleep(std::time::Duration::from_millis(500));
         lowbw_turn_off_monitors();
         let started = unsafe { winapi::um::sysinfoapi::GetTickCount() };
         let mut done = LOWBW_INJECTED.load(SeqCst);
-        let mut last_off = std::time::Instant::now();
+        let begun = std::time::Instant::now();
         while LOWBW_KEEP_OFF.load(SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if begun.elapsed() > std::time::Duration::from_secs(4 * 3600) {
+                log::info!("keeping the monitors off: 4 hours reached, stopping");
+                LOWBW_KEEP_OFF.store(false, SeqCst);
+                break;
+            }
+            let now = unsafe { winapi::um::sysinfoapi::GetTickCount() };
+            let last_inject = LOWBW_LAST_INJECT_TICK.load(SeqCst);
             // Input on the machine itself: input newer than our own start and than the
             // controller's latest input by more than a second.
             let mut lii = LASTINPUTINFO {
                 cbSize: std::mem::size_of::<LASTINPUTINFO>() as _,
                 dwTime: 0,
             };
-            if unsafe { GetLastInputInfo(&mut lii) } != 0 {
-                let last_inject = LOWBW_LAST_INJECT_TICK.load(SeqCst);
+            if unsafe { GetLastInputInfo(&mut lii) } == 0 {
+                // Without a reliable way to see local input, do not keep turning them off.
+                log::error!("GetLastInputInfo failed, keeping the monitors off stops");
+                LOWBW_KEEP_OFF.store(false, SeqCst);
+                break;
+            } else {
                 let after_start = lii.dwTime.wrapping_sub(started) as i32 > 1000;
                 let after_inject =
                     last_inject == 0 || lii.dwTime.wrapping_sub(last_inject) as i32 > 1000;
@@ -5256,9 +5291,9 @@ pub fn lowbw_keep_monitors_off_start() {
                 }
             }
             let n = LOWBW_INJECTED.load(SeqCst);
-            if n != done && last_off.elapsed() >= std::time::Duration::from_millis(100) {
+            if n != done && now.wrapping_sub(last_inject) >= LOWBW_REOFF_IDLE {
                 done = n;
-                last_off = std::time::Instant::now();
+                log::info!("controller idle, monitors off again");
                 lowbw_turn_off_monitors_quiet();
             }
         }
@@ -5283,7 +5318,5 @@ pub fn lowbw_keep_monitors_off_stop() {
 }
 
 fn lowbw_turn_off_monitors_quiet() {
-    unsafe {
-        PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2);
-    }
+    lowbw_monitor_power_off();
 }
