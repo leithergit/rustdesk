@@ -130,6 +130,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Show quality monitor", "顯示品質監測"),
         ("Grayscale (saves bandwidth)", "灰階畫面（省頻寬）"),
         ("Turn off remote monitor (save power)", "關閉遠端顯示器（節能）"),
+        ("Turn remote monitor back on", "恢復遠端顯示器"),
         ("Disable clipboard", "停用剪貼簿"),
         ("Lock after session end", "工作階段結束後鎖定電腦"),
         ("Insert Ctrl + Alt + Del", "插入 Ctrl + Alt + Del"),
