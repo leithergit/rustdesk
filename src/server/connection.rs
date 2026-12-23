@@ -265,10 +265,11 @@ lazy_static::lazy_static! {
     static ref FONT_SMOOTHING_GUARD: Arc<Mutex<Option<crate::platform::FontSmoothingGuard>>> =
         Default::default();
 }
-/// Low-bandwidth build: set after the controller turned the monitors off. Plain mouse moves are
-/// then not injected, so the controller's pointer passing over the view does not wake the
-/// monitors at once; a click, the wheel or a key does, and clears it.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// Low-bandwidth build, Linux and macOS: set after the controller turned the monitors off.
+/// Plain mouse moves are then not injected, so the controller's pointer passing over the view
+/// does not wake the monitors at once; a click, the wheel or a key does, and clears it.
+/// Windows keeps the monitors off while the controller works instead (platform::windows).
+#[cfg(not(any(target_os = "android", target_os = "ios", windows)))]
 static LOWBW_MONITOR_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
@@ -3457,6 +3458,9 @@ impl Connection<'_> {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        #[cfg(windows)]
+                        crate::platform::lowbw_keep_monitors_off_note_input();
+                        #[cfg(not(windows))]
                         if LOWBW_MONITOR_OFF.load(Ordering::SeqCst) {
                             let t = me.mask & crate::input::MOUSE_TYPE_MASK;
                             if t == crate::input::MOUSE_TYPE_MOVE
@@ -3605,6 +3609,9 @@ impl Connection<'_> {
                         return true;
                     }
                     if self.peer_keyboard_enabled() {
+                        #[cfg(windows)]
+                        crate::platform::lowbw_keep_monitors_off_note_input();
+                        #[cfg(not(windows))]
                         LOWBW_MONITOR_OFF.store(false, Ordering::SeqCst);
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
@@ -5397,12 +5404,17 @@ impl Connection<'_> {
         if o.lowbw_monitor_off.enum_value() == Ok(BoolOption::Yes) {
             if self.peer_keyboard_enabled() && !self.is_authed_view_camera_conn() {
                 log::info!("peer c={} asked to turn the monitors off", self.inner.id);
-                LOWBW_MONITOR_OFF.store(true, Ordering::SeqCst);
-                std::thread::spawn(|| {
-                    // Let the controller's menu click settle before the monitors go off.
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    crate::platform::lowbw_turn_off_monitors();
-                });
+                #[cfg(windows)]
+                crate::platform::lowbw_keep_monitors_off_start();
+                #[cfg(not(windows))]
+                {
+                    LOWBW_MONITOR_OFF.store(true, Ordering::SeqCst);
+                    std::thread::spawn(|| {
+                        // Let the controller's menu click settle before the monitors go off.
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        crate::platform::lowbw_turn_off_monitors();
+                    });
+                }
             } else {
                 log::info!("monitor off ignored: no keyboard permission");
             }
@@ -7284,6 +7296,7 @@ extern "C" fn connection_shutdown_hook() {
     #[cfg(target_os = "windows")]
     {
         *FONT_SMOOTHING_GUARD.lock().unwrap() = None;
+        crate::platform::lowbw_keep_monitors_off_stop();
     }
 }
 
@@ -7596,6 +7609,7 @@ mod raii {
                 #[cfg(target_os = "windows")]
                 {
                     *FONT_SMOOTHING_GUARD.lock().unwrap() = None;
+                    crate::platform::lowbw_keep_monitors_off_stop();
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();

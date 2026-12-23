@@ -5185,8 +5185,8 @@ impl Drop for FontSmoothingGuard {
 
 /// Low-bandwidth build: powers the monitors off, for saving energy (not a screen saver, not a
 /// lock). Any mouse or keyboard input on that machine, including input from the controller,
-/// turns them back on. While they are off, Windows usually stops producing new frames, so the
-/// remote view stays on the last picture until they are on again.
+/// turns them back on; `lowbw_keep_monitors_off_start` turns them off again after the
+/// controller's input. Screen capture keeps running while they are off.
 pub fn lowbw_turn_off_monitors() {
     const MONITOR_OFF: isize = 2;
     unsafe {
@@ -5205,5 +5205,85 @@ pub fn lowbw_turn_off_monitors() {
         } else {
             log::info!("monitors turned off");
         }
+    }
+}
+
+static LOWBW_KEEP_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Counts the controller's injected inputs while the monitors are kept off.
+static LOWBW_INJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// GetTickCount() of the controller's latest injected input.
+static LOWBW_LAST_INJECT_TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Low-bandwidth build: turns the monitors off and keeps them off while the controller works.
+/// Windows treats injected input as a user at the machine and powers the monitors on, so after
+/// each burst of the controller's input they are sent the power-off again, at most every 100 ms.
+/// The mode ends when someone uses the machine's own mouse or keyboard (their input is left to
+/// wake the monitors), or when `lowbw_keep_monitors_off_stop` is called.
+pub fn lowbw_keep_monitors_off_start() {
+    if LOWBW_KEEP_OFF.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        // Already running: just turn them off again.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            lowbw_turn_off_monitors();
+        });
+        return;
+    }
+    std::thread::spawn(|| {
+        use std::sync::atomic::Ordering::SeqCst;
+        // Let the controller's menu click settle before the monitors go off.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        lowbw_turn_off_monitors();
+        let started = unsafe { winapi::um::sysinfoapi::GetTickCount() };
+        let mut done = LOWBW_INJECTED.load(SeqCst);
+        let mut last_off = std::time::Instant::now();
+        while LOWBW_KEEP_OFF.load(SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            // Input on the machine itself: input newer than our own start and than the
+            // controller's latest input by more than a second.
+            let mut lii = LASTINPUTINFO {
+                cbSize: std::mem::size_of::<LASTINPUTINFO>() as _,
+                dwTime: 0,
+            };
+            if unsafe { GetLastInputInfo(&mut lii) } != 0 {
+                let last_inject = LOWBW_LAST_INJECT_TICK.load(SeqCst);
+                let after_start = lii.dwTime.wrapping_sub(started) as i32 > 1000;
+                let after_inject =
+                    last_inject == 0 || lii.dwTime.wrapping_sub(last_inject) as i32 > 1000;
+                if after_start && after_inject {
+                    log::info!("local input on the controlled machine, monitors left on");
+                    LOWBW_KEEP_OFF.store(false, SeqCst);
+                    break;
+                }
+            }
+            let n = LOWBW_INJECTED.load(SeqCst);
+            if n != done && last_off.elapsed() >= std::time::Duration::from_millis(100) {
+                done = n;
+                last_off = std::time::Instant::now();
+                lowbw_turn_off_monitors_quiet();
+            }
+        }
+        LOWBW_LAST_INJECT_TICK.store(0, SeqCst);
+        log::info!("keeping the monitors off ended");
+    });
+}
+
+/// Call for each of the controller's mouse or key events, before it is injected.
+pub fn lowbw_keep_monitors_off_note_input() {
+    if LOWBW_KEEP_OFF.load(std::sync::atomic::Ordering::SeqCst) {
+        LOWBW_LAST_INJECT_TICK.store(
+            unsafe { winapi::um::sysinfoapi::GetTickCount() },
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        LOWBW_INJECTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub fn lowbw_keep_monitors_off_stop() {
+    LOWBW_KEEP_OFF.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn lowbw_turn_off_monitors_quiet() {
+    unsafe {
+        PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2);
     }
 }
