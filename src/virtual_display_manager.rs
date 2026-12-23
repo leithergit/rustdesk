@@ -822,6 +822,39 @@ pub mod amyuni_idd {
         Ok(())
     }
 
+    /// Low-bandwidth build: on some laptops (seen on Windows 11 26H2 with only
+    /// the built-in panel) the plugged-in virtual display stays connected but
+    /// outside the desktop, so privacy mode 2 fails with "No active virtual
+    /// displays after privacy mode preparation". Windows then keeps the
+    /// projection it last used for the built-in panel alone. Asking for the
+    /// extend topology, as Win+P "Extend" does, brings the display in.
+    fn lowbw_activate_inactive_display() {
+        let wait_active = |timeout: Duration| {
+            let started = Instant::now();
+            while started.elapsed() < timeout {
+                if get_monitor_count() > 0 {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            get_monitor_count() > 0
+        };
+        if wait_active(Duration::from_millis(1500)) {
+            return;
+        }
+        log::info!(
+            "LOWBW privacy: virtual display not active after plug-in, adapters (name, state flags): {:?}",
+            windows::lowbw_device_state_flags(super::AMYUNI_IDD_DEVICE_STRING)
+        );
+        let res = windows::lowbw_extend_topology();
+        let active = wait_active(Duration::from_secs(3));
+        log::info!(
+            "LOWBW privacy: SetDisplayConfig(extend) returned {}, virtual display active: {}",
+            res,
+            active
+        );
+    }
+
     pub fn prepare_privacy_monitor(cancelled: impl Fn() -> bool) -> ResultType<Option<u32>> {
         static PREPARATION_LOCK: Mutex<()> = Mutex::new(());
         let _preparation = lock_privacy_preparation(&PREPARATION_LOCK, &cancelled)?;
@@ -843,6 +876,7 @@ pub mod amyuni_idd {
             bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
         }
         plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
+        lowbw_activate_inactive_display();
         // Complete observation even if cancelled, so a retry can reuse the result.
         if let Err(error) = finish_privacy_initialization() {
             let cleanup = cleanup_prepared_monitor();
@@ -1054,6 +1088,50 @@ mod windows {
     const DIGCF_PRESENT: DWORD = 0x00000002;
     const SPDRP_DEVICEDESC: DWORD = 0x00000000;
     const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+
+    /// Low-bandwidth build: every display adapter whose description starts
+    /// with `device_string`, active or not, with its state flags.
+    pub(super) fn lowbw_device_state_flags(device_string: &str) -> Vec<(String, DWORD)> {
+        let mut found = Vec::new();
+        let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
+        dd.cb = std::mem::size_of::<DISPLAY_DEVICEW>() as DWORD;
+        let mut i_dev_num = 0;
+        while unsafe { EnumDisplayDevicesW(null_mut(), i_dev_num, &mut dd, 0) } != 0 {
+            i_dev_num += 1;
+            let ds = String::from_utf16_lossy(&dd.DeviceString);
+            if ds.starts_with(device_string.trim_end_matches('\0')) {
+                let name = String::from_utf16_lossy(&dd.DeviceName);
+                found.push((name.trim_end_matches('\0').to_owned(), dd.StateFlags));
+            }
+        }
+        found
+    }
+
+    /// Low-bandwidth build: apply the extend topology to all connected
+    /// displays, as Win+P "Extend" does. Returns the SetDisplayConfig result.
+    pub(super) fn lowbw_extend_topology() -> i32 {
+        #[link(name = "user32")]
+        extern "system" {
+            fn SetDisplayConfig(
+                num_path_array_elements: u32,
+                path_array: *mut std::ffi::c_void,
+                num_mode_info_array_elements: u32,
+                mode_info_array: *mut std::ffi::c_void,
+                flags: u32,
+            ) -> i32;
+        }
+        const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+        const SDC_APPLY: u32 = 0x0000_0080;
+        unsafe {
+            SetDisplayConfig(
+                0,
+                null_mut(),
+                0,
+                null_mut(),
+                SDC_APPLY | SDC_TOPOLOGY_EXTEND,
+            )
+        }
+    }
 
     #[inline]
     pub(super) fn is_device_name(device_name: &str, name: &str) -> bool {
