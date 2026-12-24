@@ -262,7 +262,7 @@ jobs:
       matrix:
         job:
         - target: aarch64-apple-darwin
-          os: macos-26
+          os: macos-15
           extra-build-args: --screencapturekit
           extra-cargo-features: ',screencapturekit'
           arch: aarch64
