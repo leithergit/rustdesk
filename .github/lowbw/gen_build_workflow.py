@@ -50,6 +50,10 @@ win['steps'].append({'name':'Upload installer and portable exe','uses':'actions/
 # macOS arm64 needs the Flutter 3.44 source patch, keep it there
 # macOS x86_64 dropped: Lee asked for Apple silicon only (the Intel build failed)
 mac = take('build-for-macOS', {'aarch64'}, keep_names={'Patch RustDesk sources for Flutter 3.44 (arm64)'})
+# GitHub kept leaving macos-26 jobs unassigned on this fork; macos-15 is Apple silicon too
+for x in mac['strategy']['matrix']['job']:
+    if str(x.get('os', '')).startswith('macos-26'):
+        x['os'] = 'macos-15'
 # Xcode ad-hoc signs the app, then build.py copies `service` into Contents/MacOS, which breaks the
 # bundle seal: macOS then calls the downloaded app "damaged". So the app is always signed again
 # before the dmg: with the Developer ID certificate when the fork has the MACOS_P12_* secrets,
