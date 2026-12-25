@@ -487,7 +487,7 @@ fn repeat_error_limits_are_codec_specific() {
     for (codec, expected_calls) in [
         (CodecFormat::VP8, 100),
         (CodecFormat::VP9, 100),
-        (CodecFormat::AV1, 0),
+        (CodecFormat::AV1, 100),
         (CodecFormat::H264, 3),
         (CodecFormat::H265, 3),
     ] {
