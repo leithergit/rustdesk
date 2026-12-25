@@ -77,6 +77,36 @@ use base::{
     message_proto::{option_message::BoolOption, *},
 };
 pub use helper::*;
+
+/// Desktop client sends `VideoReceived` for every video frame as soon as it is read off the
+/// socket, and asks for it with `video_ack_required`, so the controlled side can keep only a
+/// frame or two in flight instead of filling the socket and relay buffers on a slow link.
+/// Disable with env `RUSTDESK_VIDEO_ACK=0` or option `video-ack` = `N`.
+pub fn video_ack_enabled() -> bool {
+    lazy_static::lazy_static! {
+        static ref ON: bool = {
+            let v = match std::env::var("RUSTDESK_VIDEO_ACK") {
+                Ok(v) if !v.is_empty() => v,
+                _ => hbb_common::config::Config::get_option("video-ack"),
+            };
+            !(v == "0" || v.eq_ignore_ascii_case("n"))
+        };
+    }
+    *ON
+}
+
+pub fn vflow_log_enabled() -> bool {
+    lazy_static::lazy_static! {
+        static ref ON: bool = {
+            let v = match std::env::var("RUSTDESK_VFLOW_LOG") {
+                Ok(v) if !v.is_empty() => v,
+                _ => hbb_common::config::Config::get_option("vflow-log"),
+            };
+            v == "1" || v.eq_ignore_ascii_case("y")
+        };
+    }
+    *ON
+}
 use scrap::{
     codec::Decoder,
     record::{Recorder, RecorderContext},
@@ -3325,6 +3355,18 @@ impl LoginConfigHandler {
                     option.show_my_cursor = BoolOption::No.into();
                 }
             }
+        } else if name == "video-grayscale" {
+            let on = !config.options.get(&name).map(|v| !v.is_empty()).unwrap_or(false);
+            if on {
+                config.options.insert(name.clone(), "Y".to_owned());
+            } else {
+                config.options.remove(&name);
+            }
+            self.config.options = config.options.clone();
+            option.video_grayscale = (if on { BoolOption::Yes } else { BoolOption::No }).into();
+        } else if name == "lowbw-monitor-off" {
+            // One-shot action, nothing to remember.
+            option.lowbw_monitor_off = BoolOption::Yes.into();
         } else if name == "show-my-cursor" {
             config.show_my_cursor.v = !config.show_my_cursor.v;
             option.show_my_cursor = if config.show_my_cursor.v {
@@ -3439,6 +3481,9 @@ impl LoginConfigHandler {
         }
         if self.get_toggle_option("disable-audio") {
             msg.disable_audio = BoolOption::Yes.into();
+        }
+        if self.get_toggle_option("video-grayscale") {
+            msg.video_grayscale = BoolOption::Yes.into();
         }
         if !view_only && self.get_toggle_option(keys::OPTION_ENABLE_FILE_COPY_PASTE) {
             msg.enable_file_transfer = BoolOption::Yes.into();
@@ -3881,6 +3926,8 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
+            video_ack_required: video_ack_enabled()
+                && matches!(self.conn_type, ConnType::DEFAULT_CONN | ConnType::VIEW_CAMERA),
             ..Default::default()
         };
         if self.skips_saved_password() {

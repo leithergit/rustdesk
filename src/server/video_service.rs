@@ -173,10 +173,131 @@ pub fn notify_video_frame_fetched_by_conn_id(conn_id: i32, frame_tm: Option<Inst
     }
 }
 
-struct VideoFrameController {
+lazy_static::lazy_static! {
+    // Connections whose peer sends `VideoReceived` for every video frame (`video_ack_required`).
+    static ref VIDEO_ACK_CONNS: Mutex<HashSet<i32>> = Default::default();
+}
+
+/// Mark a connection as one that acknowledges each video frame. Its frames are then counted as
+/// in flight until the ack arrives, and up to `video_ack_window()` of them may be outstanding.
+pub fn set_conn_video_ack(conn_id: i32, on: bool) {
+    let mut conns = VIDEO_ACK_CONNS.lock().unwrap();
+    if on {
+        conns.insert(conn_id);
+    } else {
+        conns.remove(&conn_id);
+    }
+}
+
+fn env_or_option(env_key: &str, option_key: &str) -> String {
+    match std::env::var(env_key) {
+        Ok(v) if !v.is_empty() => v,
+        _ => config::Config::get_option(option_key),
+    }
+}
+
+/// Frames that may be in flight to an acking connection. 2 lets the next frame be encoded while
+/// the previous one is still on the wire, but never lets a backlog build up in the socket or
+/// relay. Override with env `RUSTDESK_VIDEO_ACK_WINDOW` or option `video-ack-window` (1..=8).
+pub fn video_ack_window() -> usize {
+    env_or_option("RUSTDESK_VIDEO_ACK_WINDOW", "video-ack-window")
+        .trim()
+        .parse::<usize>()
+        .unwrap_or(2)
+        .clamp(1, 8)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum GrayMode {
+    Off,
+    Always,
+    LowBw,
+}
+
+/// Grayscale video: chroma planes are set to 128 before encoding, so only brightness is sent.
+/// Env `RUSTDESK_GRAYSCALE` or option `video-grayscale`, read on the controlled side:
+/// `1`/`Y` = always, `lowbw` = only while the AV1 (libaom) encoder is in low-bandwidth mode,
+/// anything else = off (default). Software (YUV) encoders only; GPU texture encoding is untouched.
+pub fn gray_mode() -> GrayMode {
+    lazy_static::lazy_static! {
+        static ref MODE: GrayMode = {
+            let v = env_or_option("RUSTDESK_GRAYSCALE", "video-grayscale");
+            let v = v.trim();
+            if v == "1" || v.eq_ignore_ascii_case("y") {
+                GrayMode::Always
+            } else if v.eq_ignore_ascii_case("lowbw") || v.eq_ignore_ascii_case("auto") {
+                GrayMode::LowBw
+            } else {
+                GrayMode::Off
+            }
+        };
+    }
+    *MODE
+}
+
+lazy_static::lazy_static! {
+    // Connections whose controller turned on grayscale from its session menu.
+    static ref GRAY_CONNS: Mutex<HashSet<i32>> = Default::default();
+}
+
+/// Grayscale requested by a controller (menu "Grayscale"). Any such viewer turns it on.
+pub fn set_conn_gray(conn_id: i32, on: bool) {
+    let mut conns = GRAY_CONNS.lock().unwrap();
+    if on {
+        conns.insert(conn_id);
+    } else {
+        conns.remove(&conn_id);
+    }
+}
+
+fn gray_now() -> bool {
+    if !GRAY_CONNS.lock().unwrap().is_empty() {
+        return true;
+    }
+    match gray_mode() {
+        GrayMode::Off => false,
+        GrayMode::Always => true,
+        GrayMode::LowBw => scrap::aom::LOWBW_ACTIVE.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Timestamped per-frame logs ("VFLOW ...") for encode, send and ack.
+/// Env `RUSTDESK_VFLOW_LOG=1` or option `vflow-log` = `Y`.
+pub fn vflow_log_enabled() -> bool {
+    lazy_static::lazy_static! {
+        static ref ON: bool = {
+            let v = env_or_option("RUSTDESK_VFLOW_LOG", "vflow-log");
+            v == "1" || v.eq_ignore_ascii_case("y")
+        };
+    }
+    *ON
+}
+
+#[inline]
+pub fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+pub fn video_frame_pts(vf: &VideoFrame) -> Option<(i64, bool, usize)> {
+    use base::message_proto::video_frame::Union;
+    let frames = match vf.union.as_ref()? {
+        Union::Vp9s(f) | Union::H264s(f) | Union::H265s(f) | Union::Vp8s(f) | Union::Av1s(f) => f,
+        _ => return None,
+    };
+    let bytes = frames.frames.iter().map(|f| f.data.len()).sum();
+    let key = frames.frames.iter().any(|f| f.key);
+    frames.frames.last().map(|f| (f.pts, key, bytes))
+}
+
+pub(super) struct VideoFrameController {
     display_idx: usize,
     cur: Instant,
     send_conn_ids: HashSet<i32>,
+    // conn id -> frames sent and not yet fetched (non-acking peer) or acked (acking peer).
+    inflight: HashMap<i32, usize>,
 }
 
 impl VideoFrameController {
@@ -185,66 +306,133 @@ impl VideoFrameController {
             display_idx,
             cur: Instant::now(),
             send_conn_ids: HashSet::new(),
+            inflight: HashMap::new(),
         }
     }
 
     fn reset(&mut self) {
+        // In-flight counts survive across loop iterations; only the per-iteration set is cleared.
         self.send_conn_ids.clear();
     }
 
     fn set_send(&mut self, tm: Instant, conn_ids: HashSet<i32>) {
         if !conn_ids.is_empty() {
             self.cur = tm;
+            // A connection that is no longer subscribed will never fetch or ack again.
+            self.inflight.retain(|id, _| conn_ids.contains(id));
+            for id in conn_ids.iter() {
+                *self.inflight.entry(*id).or_insert(0) += 1;
+            }
             self.send_conn_ids = conn_ids;
-            DISPLAY_CONN_IDS
-                .lock()
-                .unwrap()
-                .insert(self.display_idx, self.send_conn_ids.clone());
+            self.sync_display_conn_ids();
+        }
+    }
+
+    // Acks are routed to this display only while it is listed in DISPLAY_CONN_IDS,
+    // so keep the connections listed as long as they are tracked here.
+    fn sync_display_conn_ids(&self) {
+        let mut map = DISPLAY_CONN_IDS.lock().unwrap();
+        if self.inflight.is_empty() {
+            map.remove(&self.display_idx);
+        } else {
+            map.insert(self.display_idx, self.inflight.keys().cloned().collect());
+        }
+    }
+
+    fn window_for(id: &i32, ack_conns: &HashSet<i32>, ack_window: usize) -> usize {
+        if ack_conns.contains(id) {
+            ack_window
+        } else {
+            // Same as before: wait until the previous frame is taken off the channel.
+            1
+        }
+    }
+
+    /// True when every connection has room for one more frame.
+    fn can_send_next(&self) -> bool {
+        if self.inflight.is_empty() {
+            return true;
+        }
+        let ack_conns = VIDEO_ACK_CONNS.lock().unwrap();
+        let ack_window = video_ack_window();
+        self.inflight
+            .iter()
+            .all(|(id, n)| *n < Self::window_for(id, &ack_conns, ack_window))
+    }
+
+    fn has_ack_conn(&self) -> bool {
+        let ack_conns = VIDEO_ACK_CONNS.lock().unwrap();
+        self.inflight.keys().any(|id| ack_conns.contains(id))
+    }
+
+    fn inflight_desc(&self) -> String {
+        format!("{:?}", self.inflight)
+    }
+
+    fn on_fetched(&mut self, id: i32, instant: Option<Instant>) {
+        match instant {
+            // `None` is sent when the connection closes.
+            None => {
+                self.inflight.remove(&id);
+            }
+            Some(tm) => {
+                log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
+                if let Some(n) = self.inflight.get_mut(&id) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    fn on_wait_timeout(&mut self) {
+        log::warn!(
+            "display {} video frame wait timeout, in flight: {}",
+            self.display_idx,
+            self.inflight_desc()
+        );
+        for n in self.inflight.values_mut() {
+            *n = 0;
+        }
+    }
+
+    fn receiver(&self) -> Option<FrameFetchedNotifierReceiver> {
+        FRAME_FETCHED_NOTIFIERS
+            .lock()
+            .unwrap()
+            .get(&self.display_idx)
+            .map(|n| n.1.clone())
+    }
+
+    /// Apply every notification already queued, without waiting.
+    fn drain(&mut self) {
+        let Some(receiver) = self.receiver() else {
+            return;
+        };
+        let Ok(mut guard) = receiver.try_lock() else {
+            return;
+        };
+        while let Ok((id, instant)) = guard.try_recv() {
+            self.on_fetched(id, instant);
         }
     }
 
     #[tokio::main(flavor = "current_thread")]
-    async fn try_wait_next(&mut self, fetched_conn_ids: &mut HashSet<i32>, timeout_millis: u64) {
-        if self.send_conn_ids.is_empty() {
+    async fn try_wait_next(&mut self, timeout_millis: u64) {
+        if self.inflight.is_empty() {
             return;
         }
-
-        let timeout_dur = Duration::from_millis(timeout_millis as u64);
-        let receiver = {
-            match FRAME_FETCHED_NOTIFIERS
-                .lock()
-                .unwrap()
-                .get(&self.display_idx)
-            {
-                Some(notifier) => notifier.1.clone(),
-                None => {
-                    return;
-                }
-            }
+        let Some(receiver) = self.receiver() else {
+            return;
         };
+        let timeout_dur = Duration::from_millis(timeout_millis as u64);
         let mut receiver_guard = receiver.lock().await;
         match tokio::time::timeout(timeout_dur, receiver_guard.recv()).await {
-            Err(_) => {
-                // break if timeout
-                // log::error!("blocking wait frame receiving timeout {}", timeout_millis);
-            }
-            Ok(Some((id, instant))) => {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
-            Ok(None) => {
-                // this branch would never be reached
-            }
+            Err(_) => {}
+            Ok(Some((id, instant))) => self.on_fetched(id, instant),
+            Ok(None) => {}
         }
-        while !receiver_guard.is_empty() {
-            if let Some((id, instant)) = receiver_guard.recv().await {
-                if let Some(tm) = instant {
-                    log::trace!("Channel recv latency: {}", tm.elapsed().as_secs_f32());
-                }
-                fetched_conn_ids.insert(id);
-            }
+        while let Ok((id, instant)) = receiver_guard.try_recv() {
+            self.on_fetched(id, instant);
         }
     }
 }
@@ -658,6 +846,9 @@ fn run(vs: VideoService) -> ResultType<()> {
     );
     let client_record = video_qos.record();
     drop(video_qos);
+    // Grayscale is applied to the YUV planes on the CPU, so while it is on, H264/H265 use the
+    // RAM (YUV) hardware encoder instead of GPU texture encoding; see get_encoder_config.
+    let cfg_gray = gray_now();
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
@@ -729,6 +920,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut would_block_count = 0u32;
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
+    let mut last_gray = false;
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
@@ -788,6 +980,12 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         if Encoder::use_i444(&encoder_cfg) != use_i444 {
             log::info!("switch due to i444 changed");
+            bail!("SWITCH");
+        }
+        #[cfg(feature = "vram")]
+        if matches!(codec_format, CodecFormat::H264 | CodecFormat::H265) && gray_now() != cfg_gray
+        {
+            log::info!("switch due to grayscale changed (texture encoding off while grayscale)");
             bail!("SWITCH");
         }
         #[cfg(all(windows, feature = "vram"))]
@@ -870,7 +1068,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
 
-                    let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
+                    let gray = gray_now();
+                    if gray != last_gray {
+                        log::info!("VFLOW gray {}", if gray { "on" } else { "off" });
+                        last_gray = gray;
+                    }
+                    let frame = frame.to_ex(encoder.yuvfmt(), &mut yuv, &mut mid_data, gray)?;
                     static_refresh.on_frame(&frame);
                     let result = handle_one_frame(
                         display_idx,
@@ -1010,20 +1213,35 @@ fn run(vs: VideoService) -> ResultType<()> {
             }
         }
 
-        let mut fetched_conn_ids = HashSet::new();
-        let timeout_millis = 3_000u64;
+        // Flow control: do not capture/encode the next frame until every connection has room
+        // for it (window 1 for non-acking peers, `video_ack_window()` for acking peers).
+        // Frames that would have been produced meanwhile are simply never captured, so the
+        // next capture is always the latest screen.
+        // An acking peer's acks come over TCP and do arrive; a large frame on a slow link can
+        // take several seconds, and resetting early would let a backlog build up again.
+        let timeout_millis = if frame_controller.has_ack_conn() { 15_000u64 } else { 3_000u64 };
         let wait_begin = Instant::now();
-        while wait_begin.elapsed().as_millis() < timeout_millis as _ {
+        frame_controller.drain();
+        while !frame_controller.can_send_next() {
+            if wait_begin.elapsed().as_millis() >= timeout_millis as _ {
+                frame_controller.on_wait_timeout();
+                break;
+            }
             if vs.source.is_monitor() {
                 check_privacy_mode_changed(&sp, display_idx, &c)?;
             }
-            frame_controller.try_wait_next(&mut fetched_conn_ids, 300);
-            // break if all connections have received current frame
-            if fetched_conn_ids.len() >= frame_controller.send_conn_ids.len() {
-                break;
-            }
+            frame_controller.try_wait_next(300);
         }
-        DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
+        frame_controller.sync_display_conn_ids();
+        if vflow_log_enabled() && !frame_controller.send_conn_ids.is_empty() {
+            log::info!(
+                "VFLOW wait d={} t={} wait_ms={} inflight={}",
+                display_idx,
+                unix_ms(),
+                wait_begin.elapsed().as_millis(),
+                frame_controller.inflight_desc()
+            );
+        }
 
         let elapsed = now.elapsed();
         // may need to enable frame(timeout)
@@ -1120,8 +1338,13 @@ fn get_encoder_config(
     let negotiated_codec = Encoder::negotiated_codec();
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
+            // Low-bandwidth build: GPU texture encoding skips the CPU YUV step where grayscale
+            // sets the chroma planes to 128, so colour would still be sent. Use the RAM encoder
+            // while grayscale is on.
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
+            if gray_now() {
+                log::info!("grayscale on: not using texture (vram) encoding");
+            } else if let Some(feature) = VRamEncoder::try_get(&c.device(), negotiated_codec) {
                 return EncoderCfg::VRAM(VRamEncoderConfig {
                     device: c.device(),
                     width: c.width,
@@ -1336,11 +1559,25 @@ fn handle_one_frame(
     let mut vpx_no_output = false;
     let first = *first_frame;
     *first_frame = false;
+    let enc_begin = Instant::now();
     match encoder.encode_to_message(frame, ms) {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
             vf.display = display as _;
+            if vflow_log_enabled() {
+                if let Some((pts, key, bytes)) = video_frame_pts(&vf) {
+                    log::info!(
+                        "VFLOW enc d={} t={} pts={} bytes={} key={} enc_ms={}",
+                        display,
+                        unix_ms(),
+                        pts,
+                        bytes,
+                        key,
+                        enc_begin.elapsed().as_millis()
+                    );
+                }
+            }
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             recorder
@@ -1514,6 +1751,12 @@ fn check_qos(
         if encoder.support_changing_quality() {
             allow_err!(encoder.set_quality(*ratio));
             video_qos.store_bitrate(encoder.bitrate());
+            log::info!(
+                "VFLOW quality t={} ratio={:.2} bitrate_kbps={}",
+                unix_ms(),
+                *ratio,
+                encoder.bitrate()
+            );
         } else {
             // Now only vaapi doesn't support changing quality
             if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {

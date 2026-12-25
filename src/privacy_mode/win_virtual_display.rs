@@ -759,6 +759,7 @@ impl PrivacyMode for PrivacyModeImpl {
         guard.succeeded = true;
 
         allow_err!(super::win_input::hook());
+        crate::platform::windows::lowbw_hide_system_cursors();
 
         Ok(true)
     }
@@ -769,6 +770,7 @@ impl PrivacyMode for PrivacyModeImpl {
         state: Option<PrivacyModeState>,
     ) -> ResultType<()> {
         self.check_off_conn_id(conn_id)?;
+        crate::platform::windows::lowbw_restore_system_cursors();
         super::win_input::unhook()?;
         let _tmp_ignore_changed_holder = crate::display_service::temp_ignore_displays_changed();
         self.restore();

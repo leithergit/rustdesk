@@ -54,6 +54,49 @@ pub struct AomEncoder {
     height: usize,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    // Low-bandwidth change: the encoder sees a clock whose steps are capped at
+    // enc_max_gap_ms(). libaom's CBR gives a frame about bitrate x (time since the last
+    // frame); after a 3 s stall that is a 3 s frame, which causes the next stall.
+    vclock: Option<(i64, i64)>, // (last real ms, last virtual ms)
+    lowbw: bool,
+    force_q_frames: u32,
+    lowbw_q_min: u32,
+}
+
+const LOWBW_RATIO: f32 = 0.3;
+
+/// True while any libaom encoder in this process is in low-bandwidth mode. Read by the
+/// grayscale switch in its "lowbw" setting.
+pub static LOWBW_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn lowbw_qmax() -> u32 {
+    static TOP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *TOP.get_or_init(|| {
+        std::env::var("RUSTDESK_LOWBW_QMAX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(63)
+            .clamp(25, 63)
+    })
+}
+
+/// RUSTDESK_LOWBW_PALETTE=1 keeps palette coding on at low bitrate (original behaviour).
+fn lowbw_palette_off() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("RUSTDESK_LOWBW_PALETTE").map(|v| v != "1").unwrap_or(true))
+}
+
+/// RUSTDESK_ENC_MAX_GAP_MS (env) caps the time step the encoder sees between frames.
+/// Default 200, 0 = off (original behaviour).
+fn enc_max_gap_ms() -> i64 {
+    static V: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("RUSTDESK_ENC_MAX_GAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(200)
+            .clamp(0, 10_000)
+    })
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -228,6 +271,10 @@ impl EncoderApi for AomEncoder {
                     height: config.height as _,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    vclock: None,
+                    lowbw: false,
+                    force_q_frames: 0,
+                    lowbw_q_min: 0,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -240,7 +287,33 @@ impl EncoderApi for AomEncoder {
             .encode(ms, input.yuv()?, STRIDE_ALIGN)
             .with_context(|| "Failed to encode")?
         {
-            frames.push(Self::create_frame(frame));
+            let mut f = Self::create_frame(frame);
+            // Keep the real timestamp on the wire; only the encoder sees the capped clock.
+            f.pts = ms;
+            frames.push(f);
+        }
+        if self.force_q_frames > 0 {
+            self.force_q_frames -= 1;
+            if self.force_q_frames == 0 {
+                let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+                c.rc_min_quantizer = self.lowbw_q_min.min(c.rc_max_quantizer);
+                call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+            }
+        }
+        if std::env::var("RUSTDESK_VFLOW_LOG").map(|v| v == "1").unwrap_or(false) {
+            let mut q: i32 = -1;
+            unsafe {
+                aom_codec_control(
+                    &mut self.ctx,
+                    aome_enc_control_id::AOME_GET_LAST_QUANTIZER_64 as i32,
+                    &mut q as *mut i32,
+                );
+            }
+            let c = unsafe { *self.ctx.config.enc.to_owned() };
+            log::info!(
+                "VFLOW aomq pts={} q={} q_range={}-{} target_kbps={}",
+                ms, q, c.rc_min_quantizer, c.rc_max_quantizer, c.rc_target_bitrate
+            );
         }
         if frames.len() > 0 {
             Ok(Self::create_video_frame(frames))
@@ -259,12 +332,45 @@ impl EncoderApi for AomEncoder {
     }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+        // Low-bandwidth mode (see LOWBW_RATIO), with hysteresis so a brief rise of the ratio
+        // does not bring back 160 KB frames: on below 0.3, off only above 0.5.
+        let was = self.lowbw;
+        self.lowbw = if was { ratio < 0.5 } else { ratio < LOWBW_RATIO };
         let mut c = unsafe { *self.ctx.config.enc.to_owned() };
-        let (q_min, q_max) = Self::calc_q_values(ratio);
+        let (mut q_min, mut q_max) = Self::calc_q_values(ratio);
+        if self.lowbw {
+            // q_max is only a ceiling: CBR still picks the lowest q that fits the budget.
+            q_max = q_max.max(lowbw_qmax());
+            if !was {
+                // libaom moves q only ~2 steps a frame; at 0.3 fps that takes half a minute,
+                // and every frame in between is ~3 s long. Jump straight to the top for a
+                // few frames, then let rate control come down from there.
+                self.force_q_frames = 3;
+            }
+            self.lowbw_q_min = q_min;
+            if self.force_q_frames > 0 {
+                q_min = q_max;
+            }
+        }
         c.rc_min_quantizer = q_min;
         c.rc_max_quantizer = q_max;
         c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
         call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        if was != self.lowbw {
+            log::info!("VFLOW aom lowbw {}", if self.lowbw { "on" } else { "off" });
+            LOWBW_ACTIVE.store(self.lowbw, std::sync::atomic::Ordering::Relaxed);
+            // Palette coding (used for text in screen-content mode) does not get cheaper with
+            // a higher quantizer, so a full-screen text change stays ~160 KB whatever q is.
+            if lowbw_palette_off() {
+                unsafe {
+                    aom_codec_control(
+                        &mut self.ctx,
+                        aome_enc_control_id::AV1E_SET_ENABLE_PALETTE as i32,
+                        if self.lowbw { 0 } else { 1 } as std::os::raw::c_int,
+                    );
+                }
+            }
+        }
         Ok(())
     }
 
@@ -309,7 +415,18 @@ impl AomEncoder {
             stride_align as _,
             data.as_ptr() as _,
         ));
-        let pts = webrtc::kTimeBaseDen / 1000 * ms;
+        let max_gap = enc_max_gap_ms();
+        let vms = if max_gap <= 0 {
+            ms
+        } else {
+            let v = match self.vclock {
+                None => ms,
+                Some((last_real, last_v)) => last_v + (ms - last_real).clamp(1, max_gap),
+            };
+            self.vclock = Some((ms, v));
+            v
+        };
+        let pts = webrtc::kTimeBaseDen / 1000 * vms;
         let duration = webrtc::kTimeBaseDen / 1000;
         call_aom!(aom_codec_encode(
             &mut self.ctx,

@@ -687,6 +687,56 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
           actionId: kShortcutActionInsertLock),
     );
   }
+  // lowbw build: power off the remote monitors (energy saving, not lock or screen saver)
+  if (isDefaultConn &&
+      !ffiModel.viewOnly &&
+      ffi.ffiModel.keyboard &&
+      (pi.platform == kPeerPlatformLinux ||
+          pi.platform == kPeerPlatformWindows ||
+          pi.platform == kPeerPlatformMacOS)) {
+    // On a Windows peer that offers privacy mode 2, reuse it: the IDD virtual
+    // display becomes the only display and the physical panels are detached,
+    // so they stay dark whatever the controller does and nothing has to keep
+    // sending monitor-off. Needs an installed RustDesk (service running) on
+    // Windows 10 2004 or later. Otherwise fall back to monitor power off.
+    const vdImpl = 'privacy_mode_impl_virtual_display';
+    final vdImpls = pi.platformAdditions[
+        kPlatformAdditionsSupportedPrivacyModeImpl] as List<dynamic>?;
+    final vdOffered = pi.platform == kPeerPlatformWindows &&
+        perms['privacy_mode'] != false &&
+        vdImpls != null &&
+        vdImpls.any((e) => e is List && e.isNotEmpty && e[0] == vdImpl);
+    final pmState = PrivacyModeState.find(id);
+    if (vdOffered && pmState.value == vdImpl) {
+      v.add(
+        TTextMenu(
+            child: Text(translate('Turn remote monitor back on')),
+            onPressed: () {
+              togglePrivacyModeTime = DateTime.now();
+              bind.sessionTogglePrivacyMode(
+                  sessionId: sessionId, implKey: vdImpl, on: false);
+            }),
+      );
+    } else {
+      v.add(
+        TTextMenu(
+            child: Text(translate('Turn off remote monitor (save power)')),
+            onPressed: () {
+              if (vdOffered &&
+                  pmState.isEmpty &&
+                  (pi.currentDisplay == 0 ||
+                      bind.sessionIsMultiUiSession(sessionId: sessionId))) {
+                togglePrivacyModeTime = DateTime.now();
+                bind.sessionTogglePrivacyMode(
+                    sessionId: sessionId, implKey: vdImpl, on: true);
+              } else {
+                bind.sessionToggleOption(
+                    sessionId: sessionId, value: 'lowbw-monitor-off');
+              }
+            }),
+      );
+    }
+  }
   // blockUserInput
   if (isDefaultConn &&
       ffi.ffiModel.keyboard &&
@@ -1089,6 +1139,19 @@ Future<List<TToggleMenu>> toolbarDisplayToggle(
         ffi.qualityMonitorModel.checkShowQualityMonitor(sessionId);
       },
       child: Text(translate('Show quality monitor'))));
+  // grayscale video (controlled side sends Y only, saves bandwidth)
+  if (isDefaultConn) {
+    final option = 'video-grayscale';
+    final value =
+        bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: option);
+    v.add(TToggleMenu(
+        value: value,
+        onChanged: (value) {
+          if (value == null) return;
+          bind.sessionToggleOption(sessionId: sessionId, value: option);
+        },
+        child: Text(translate('Grayscale (saves bandwidth)'))));
+  }
   // mute
   if (isDefaultConn && perms['audio'] != false) {
     final option = 'disable-audio';

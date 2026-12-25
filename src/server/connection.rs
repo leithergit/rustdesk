@@ -260,6 +260,18 @@ fn should_use_terminal_os_login_scope(is_terminal: bool, os_login_username: &str
 lazy_static::lazy_static! {
     static ref WALLPAPER_REMOVER: Arc<Mutex<Option<WallPaperRemover>>> = Default::default();
 }
+#[cfg(target_os = "windows")]
+lazy_static::lazy_static! {
+    static ref FONT_SMOOTHING_GUARD: Arc<Mutex<Option<crate::platform::FontSmoothingGuard>>> =
+        Default::default();
+}
+/// Low-bandwidth build, Linux and macOS: set after the controller turned the monitors off.
+/// Plain mouse moves are then not injected, so the controller's pointer passing over the view
+/// does not wake the monitors at once; a click, the wheel or a key does, and clears it.
+/// Windows keeps the monitors off while the controller works instead (platform::windows).
+#[cfg(not(any(target_os = "android", target_os = "ios", windows)))]
+static LOWBW_MONITOR_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub static MOUSE_MOVE_TIME: AtomicI64 = AtomicI64::new(0);
@@ -278,6 +290,13 @@ struct InputMouse {
     argb: u32,
     simulate: bool,
     show_cursor: bool,
+}
+
+struct VflowSent {
+    pts: i64,
+    sent: Instant,
+    bytes: usize,
+    busy: bool,
 }
 
 enum MessageInput {
@@ -443,6 +462,16 @@ pub struct Connection<'a> {
     tx_input: std_mpsc::Sender<MessageInput>,
     // handle input messages
     video_ack_required: bool,
+    // (pts, time it was taken off the channel) of video frames waiting for `VideoReceived`.
+    // TCP keeps order, so acks pop from the front.
+    vflow_unacked: std::collections::VecDeque<VflowSent>,
+    vflow_last_ack: Option<Instant>,
+    vflow_bw_samples: std::collections::VecDeque<(Instant, u32)>,
+    vflow_bw_reported: u32,
+    vflow_acc_start: Option<Instant>,
+    vflow_acc_bytes: u64,
+    vflow_last_sample: Option<Instant>,
+    vflow_min_rtt: Option<(u64, Instant)>,
     server_audit_conn: String,
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
@@ -676,6 +705,14 @@ impl Connection<'_> {
             show_my_cursor: false,
             tx_input,
             video_ack_required: false,
+            vflow_unacked: Default::default(),
+            vflow_last_ack: None,
+            vflow_bw_samples: Default::default(),
+            vflow_bw_reported: 0,
+            vflow_acc_start: None,
+            vflow_acc_bytes: 0,
+            vflow_last_sample: None,
+            vflow_min_rtt: None,
             server_audit_conn: "".to_owned(),
             server_audit_file: "".to_owned(),
             controlled_context,
@@ -1165,14 +1202,40 @@ impl Connection<'_> {
                     }
                 }
                 Some((instant, value)) = rx_video.recv() => {
-                    if !conn.video_ack_required {
-                        if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                    let mut vflow_pts = None;
+                    if let Some(message::Union::VideoFrame(vf)) = &value.union {
+                        if !conn.video_ack_required {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
+                        vflow_pts = video_service::video_frame_pts(vf);
                     }
+                    let queued_ms = instant.elapsed().as_millis();
+                    let write_begin = Instant::now();
                     if let Err(err) = conn.stream.send(&value as &Message).await {
                         conn.on_close(&err.to_string(), true).await;
                         break;
+                    }
+                    if let Some((pts, _, bytes)) = vflow_pts {
+                        if conn.video_ack_required {
+                            // Queued behind an unacked frame: the bottleneck goes straight
+                            // from that frame to this one, so the ack spacing is its rate.
+                            let busy = !conn.vflow_unacked.is_empty();
+                            conn.vflow_unacked.push_back(VflowSent { pts, sent: write_begin, bytes, busy });
+                            if conn.vflow_unacked.len() > 64 {
+                                conn.vflow_unacked.pop_front();
+                            }
+                        }
+                        if video_service::vflow_log_enabled() {
+                            log::info!(
+                                "VFLOW tx c={} t={} pts={} bytes={} queued_ms={} write_ms={}",
+                                id,
+                                video_service::unix_ms(),
+                                pts,
+                                bytes,
+                                queued_ms,
+                                write_begin.elapsed().as_millis()
+                            );
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -1346,6 +1409,7 @@ impl Connection<'_> {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
+        video_service::set_conn_video_ack(id, false);
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
@@ -2497,6 +2561,18 @@ impl Connection<'_> {
 
     fn on_remote_authorized(&self) {
         self.update_codec_on_login();
+        // Low-bandwidth build: ClearType draws coloured fringes on text, which 4:2:0 video turns
+        // into coloured blocks; standard (grey) smoothing while someone is connected avoids it.
+        #[cfg(target_os = "windows")]
+        if Config::get_option("lowbw-standard-font-smoothing") != "N" {
+            let mut guard = FONT_SMOOTHING_GUARD.lock().unwrap();
+            if guard.is_none() {
+                match crate::platform::FontSmoothingGuard::new() {
+                    Ok(g) => *guard = Some(g),
+                    Err(e) => log::info!("font smoothing unchanged: {:?}", e),
+                }
+            }
+        }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if config::option2bool(
             "allow-remove-wallpaper",
@@ -3051,6 +3127,13 @@ impl Connection<'_> {
             self.options_in_login = Some(o.clone());
         }
         self.video_ack_required = lr.video_ack_required;
+        video_service::set_conn_video_ack(self.inner.id, self.video_ack_required);
+        if self.video_ack_required {
+            log::info!(
+                "peer acks video frames, frame window {}",
+                video_service::video_ack_window()
+            );
+        }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -3405,6 +3488,18 @@ impl Connection<'_> {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        #[cfg(windows)]
+                        crate::platform::lowbw_keep_monitors_off_note_input();
+                        #[cfg(not(windows))]
+                        if LOWBW_MONITOR_OFF.load(Ordering::SeqCst) {
+                            let t = me.mask & crate::input::MOUSE_TYPE_MASK;
+                            if t == crate::input::MOUSE_TYPE_MOVE
+                                || t == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                            {
+                                return true;
+                            }
+                            LOWBW_MONITOR_OFF.store(false, Ordering::SeqCst);
+                        }
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -3544,6 +3639,10 @@ impl Connection<'_> {
                         return true;
                     }
                     if self.peer_keyboard_enabled() {
+                        #[cfg(windows)]
+                        crate::platform::lowbw_keep_monitors_off_note_input();
+                        #[cfg(not(windows))]
+                        LOWBW_MONITOR_OFF.store(false, Ordering::SeqCst);
                         // https://github.com/rustdesk/rustdesk/issues/8633
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
 
@@ -4159,6 +4258,118 @@ impl Connection<'_> {
                         }
                     }
                     Some(misc::Union::VideoReceived(_)) => {
+                        if let Some(f) = self.vflow_unacked.pop_front() {
+                            let now = Instant::now();
+                            let mut sample = 0;
+                            // Delivery rate over >= 250 ms while the link stayed busy (each frame
+                            // was sent before the previous one was acked). Single ack gaps are
+                            // too noisy: two acks often arrive in one read.
+                            // Only count it when the frame really queued (ack took 80 ms more
+                            // than the best seen); otherwise we measure how fast frames are
+                            // made, not the link.
+                            //
+                            // Safeguards (v2, after a Win7 VM on a LAN capped itself to 1 kbps):
+                            // - a sample needs >= 32 KB acked: a few small frames say nothing
+                            //   about the link, and slow acks with tiny frames read as a few kbps;
+                            // - the estimate is the highest sample of the last 10 s, so low
+                            //   readings (slow ack processing, receiver busy) cannot drag it down;
+                            // - floor 200 kbps; the cap is raised 1.5x for every 2 s of acks
+                            //   without queuing, and dropped altogether above 50 Mbps.
+                            const MIN_SAMPLE_BYTES: u64 = 32 * 1024;
+                            const BW_FLOOR_KBPS: u32 = 200;
+                            const BW_UNCAP_KBPS: u32 = 50_000;
+                            let rtt = now.saturating_duration_since(f.sent).as_millis() as u64;
+                            match self.vflow_min_rtt {
+                                Some((m, at)) if m <= rtt && now.saturating_duration_since(at).as_secs() < 30 => {}
+                                _ => self.vflow_min_rtt = Some((rtt, now)),
+                            }
+                            let min_rtt = self.vflow_min_rtt.map(|x| x.0).unwrap_or(0);
+                            let queued = rtt >= min_rtt + 80;
+                            let mut sample_dt = 0;
+                            let mut sample_bytes = 0;
+                            match (f.busy && queued, self.vflow_last_ack) {
+                                (true, Some(last)) => {
+                                    let start = *self.vflow_acc_start.get_or_insert(last);
+                                    self.vflow_acc_bytes += f.bytes as u64;
+                                    let dt = now.saturating_duration_since(start).as_millis() as u64;
+                                    if dt >= 250 && self.vflow_acc_bytes >= MIN_SAMPLE_BYTES {
+                                        sample = ((self.vflow_acc_bytes * 8 / dt) as u32).max(BW_FLOOR_KBPS);
+                                        sample_dt = dt;
+                                        sample_bytes = self.vflow_acc_bytes;
+                                        self.vflow_bw_samples.push_back((now, sample));
+                                        self.vflow_acc_start = Some(now);
+                                        self.vflow_acc_bytes = 0;
+                                        self.vflow_last_sample = Some(now);
+                                    } else if dt >= 2000 {
+                                        // Too few bytes to measure anything: start over.
+                                        self.vflow_acc_start = Some(now);
+                                        self.vflow_acc_bytes = 0;
+                                    }
+                                }
+                                _ => {
+                                    self.vflow_acc_start = None;
+                                    self.vflow_acc_bytes = 0;
+                                }
+                            }
+                            self.vflow_last_ack = Some(now);
+                            while let Some((t, _)) = self.vflow_bw_samples.front() {
+                                if now.saturating_duration_since(*t).as_secs() >= 10 {
+                                    self.vflow_bw_samples.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            // No queuing for 2 s while frames flow: raise the cap 1.5x. A link
+                            // that is really slower queues again at once and is measured again.
+                            if sample == 0 && self.vflow_bw_reported > 0 {
+                                let quiet = self
+                                    .vflow_last_sample
+                                    .map(|ls| now.saturating_duration_since(ls).as_millis() >= 2000)
+                                    .unwrap_or(true);
+                                if quiet {
+                                    self.vflow_bw_samples.clear();
+                                    self.vflow_last_sample = Some(now);
+                                    let up = self.vflow_bw_reported.saturating_mul(3) / 2;
+                                    let mut q = video_service::VIDEO_QOS.lock().unwrap();
+                                    if up > BW_UNCAP_KBPS {
+                                        self.vflow_bw_reported = 0;
+                                        q.user_bandwidth(self.inner.id, None);
+                                        log::info!("VFLOW bw uncap c={}", self.inner.id);
+                                    } else {
+                                        self.vflow_bw_reported = up;
+                                        q.user_bandwidth(self.inner.id, Some(up));
+                                        log::info!("VFLOW bw probe c={} kbps={}", self.inner.id, up);
+                                    }
+                                }
+                            }
+                            let est = self.vflow_bw_samples.iter().map(|x| x.1).max().unwrap_or(0);
+                            if est > 0 {
+                                let old = self.vflow_bw_reported;
+                                if old == 0 || est * 10 < old * 9 || est * 10 > old * 11 {
+                                    self.vflow_bw_reported = est;
+                                    video_service::VIDEO_QOS
+                                        .lock()
+                                        .unwrap()
+                                        .user_bandwidth(self.inner.id, Some(est));
+                                    // Logged without vflow-log too: this is what sets the cap.
+                                    log::info!(
+                                        "VFLOW bw est c={} kbps={} (was {}) sample={} bytes={} dt_ms={} rtt_ms={} min_rtt_ms={}",
+                                        self.inner.id, est, old, sample, sample_bytes, sample_dt, rtt, min_rtt
+                                    );
+                                }
+                            }
+                            if video_service::vflow_log_enabled() {
+                                log::info!(
+                                    "VFLOW ack c={} t={} pts={} send_to_ack_ms={} bw_sample_kbps={} bw_est_kbps={}",
+                                    self.inner.id,
+                                    video_service::unix_ms(),
+                                    f.pts,
+                                    now.saturating_duration_since(f.sent).as_millis(),
+                                    sample,
+                                    est
+                                );
+                            }
+                        }
                         video_service::notify_video_frame_fetched_by_conn_id(
                             self.inner.id,
                             Some(Instant::now().into()),
@@ -5248,6 +5459,32 @@ impl Connection<'_> {
                 }
             }
         }
+        if let Ok(q) = o.video_grayscale.enum_value() {
+            if q != BoolOption::NotSet {
+                let on = q == BoolOption::Yes;
+                log::info!("VFLOW gray requested by peer c={} on={}", self.inner.id, on);
+                video_service::set_conn_gray(self.inner.id, on);
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if o.lowbw_monitor_off.enum_value() == Ok(BoolOption::Yes) {
+            if self.peer_keyboard_enabled() && !self.is_authed_view_camera_conn() {
+                log::info!("peer c={} asked to turn the monitors off", self.inner.id);
+                #[cfg(windows)]
+                crate::platform::lowbw_keep_monitors_off_start();
+                #[cfg(not(windows))]
+                {
+                    LOWBW_MONITOR_OFF.store(true, Ordering::SeqCst);
+                    std::thread::spawn(|| {
+                        // Let the controller's menu click settle before the monitors go off.
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        crate::platform::lowbw_turn_off_monitors();
+                    });
+                }
+            } else {
+                log::info!("monitor off ignored: no keyboard permission");
+            }
+        }
         if let Ok(q) = o.disable_audio.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_audio = q == BoolOption::Yes;
@@ -5633,6 +5870,8 @@ impl Connection<'_> {
             return;
         }
         self.closed = true;
+        video_service::set_conn_gray(self.inner.id, false);
+        video_service::set_conn_video_ack(self.inner.id, false);
         #[cfg(windows)]
         self.privacy_preparation.take();
         // If voice A,B -> C, and A,B has voice call
@@ -7123,6 +7362,11 @@ extern "C" fn connection_shutdown_hook() {
     {
         *WALLPAPER_REMOVER.lock().unwrap() = None;
     }
+    #[cfg(target_os = "windows")]
+    {
+        *FONT_SMOOTHING_GUARD.lock().unwrap() = None;
+        crate::platform::lowbw_keep_monitors_off_stop();
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -7430,6 +7674,11 @@ mod raii {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 {
                     *WALLPAPER_REMOVER.lock().unwrap() = None;
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    *FONT_SMOOTHING_GUARD.lock().unwrap() = None;
+                    crate::platform::lowbw_keep_monitors_off_stop();
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 display_service::restore_resolutions();

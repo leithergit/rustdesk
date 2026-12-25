@@ -655,6 +655,7 @@ pub fn server_clip_file(
             );
         }
         ClipboardFile::FormatList { format_list } => {
+            super::file_prefetch::clear_conn(conn_id);
             log::debug!(
                 "server_format_list called, conn_id {}, format_list: {:?}",
                 conn_id,
@@ -744,13 +745,21 @@ pub fn server_clip_file(
             requested_data,
         } => {
             log::debug!("server_file_contents_response called");
-            ret = server_file_contents_response(
-                context,
+            // Low-bandwidth build: read-ahead responses are kept until Explorer reads them.
+            for d in super::file_prefetch::on_incoming_response(
                 conn_id,
                 msg_flags,
                 stream_id,
                 requested_data,
-            );
+            ) {
+                ret = server_file_contents_response(
+                    context,
+                    conn_id,
+                    d.msg_flags,
+                    d.stream_id,
+                    d.data,
+                );
+            }
             log::debug!("server_file_contents_response called, conn_id {}, msg_flags {}, stream_id {}, return {}",
                 conn_id,
                 msg_flags,
@@ -759,6 +768,7 @@ pub fn server_clip_file(
             );
         }
         ClipboardFile::TryEmpty => {
+            super::file_prefetch::clear_conn(conn_id);
             log::debug!("empty_clipboard called");
             let ret = empty_clipboard(context, conn_id);
             log::debug!(
@@ -1278,6 +1288,20 @@ extern "C" fn client_file_contents_request(
         clip_data_id,
     };
     log::debug!("client_file_contents_request called, data: {:?}", &data);
+    // Low-bandwidth build: answer sequential reads from the read-ahead when possible.
+    match super::file_prefetch::on_outgoing_request(conn_id, &data) {
+        super::file_prefetch::OutgoingAction::Send => {}
+        super::file_prefetch::OutgoingAction::Wait => return 0,
+        super::file_prefetch::OutgoingAction::Answer(bytes) => {
+            if _context.is_null() {
+                return ERROR_INTERNAL_ERROR;
+            }
+            // The C code has reset its event and recorded the expected stream id before calling
+            // us, so answering here, before it starts waiting, is safe.
+            let context = unsafe { &mut *_context };
+            return server_file_contents_response(context, conn_id, 0x1, stream_id, bytes);
+        }
+    }
     match send_data(conn_id, data) {
         Ok(_) => 0,
         Err(e) => {

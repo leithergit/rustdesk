@@ -1,0 +1,703 @@
+# Builds this branch for Windows x64, macOS arm64 (Apple silicon) and Ubuntu x64, unsigned,
+# as Actions artifacts. Runs on push to the lowbw branches (a workflow_dispatch-only file on a
+# non-default branch never shows in the Actions tab). Generated from flutter-build.yml.
+name: Low-bandwidth build (Windows x64, macOS arm64, Ubuntu; Flutter UI, unsigned)
+'on':
+  push:
+    branches:
+    - lowbw-*
+  workflow_dispatch: null
+concurrency:
+  group: lowbw-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  SCITER_RUST_VERSION: '1.75'
+  RUST_VERSION: '1.75'
+  MAC_RUST_VERSION: '1.81'
+  CARGO_NDK_VERSION: 3.1.2
+  SCITER_ARMV7_CMAKE_VERSION: 3.29.7
+  SCITER_NASM_DEBVERSION: 2.15.05-1
+  LLVM_VERSION: 15.0.6
+  FLUTTER_VERSION: 3.24.5
+  ANDROID_FLUTTER_VERSION: 3.24.5
+  FLUTTER_WINDOWS_ARM_VERSION: 3.44.9
+  FLUTTER_MACOS_ARM_VERSION: 3.44.9
+  FLUTTER_RISCV64_VERSION: 3.44.9
+  FLUTTER_RISCV64_SHA256: a9120fa4a01048bdef438ddc3a2d4b7389662ea98a95db86eeaf10382bc4efcb
+  FLUTTER_RISCV64_ENGINE: 5a2a6a42cce67f965cf540fcecf616faca624aa1
+  FLUTTER_RISCV64_ENGINE_SHA256: a305a700a3edc91511beae6d8e7f48b7bde43ae36dcfc43aadf302ea8b1b7b18
+  FLUTTER_ELINUX_VERSION: 3.16.9
+  TAG_NAME: lowbw
+  VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
+  VCPKG_COMMIT_ID: 9e593bb18ea69cc5095e012465dcd675a822ed0d
+  VCPKG_CMAKE_VERSION: 4.3.0
+  ARMV7_VCPKG_COMMIT_ID: 6f29f12e82a8293156836ad81cc9bf5af41fe836
+  VERSION: 1.5.5
+  NDK_VERSION: r28c
+  UPLOAD_ARTIFACT: 'true'
+  PUBLISH_UPDATE_METADATA: 'false'
+  SIGN_BASE_URL: '-2'
+jobs:
+  generate-bridge:
+    uses: ./.github/workflows/bridge.yml
+    with:
+      use-cache: true
+  build-RustDeskTempTopMostWindow:
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+  build-for-windows-flutter:
+    name: ${{ matrix.job.target }}
+    needs:
+    - build-RustDeskTempTopMostWindow
+    - generate-bridge
+    runs-on: ${{ matrix.job.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - target: x86_64-pc-windows-msvc
+          os: windows-2022
+          arch: x86_64
+          flutter-arch: x64
+          vcpkg-triplet: x64-windows-static
+          build-args: --vram
+    steps:
+    - name: Export GitHub Actions cache environment variables
+      if: ${{ !true }}
+      uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+      with:
+        script: 'core.exportVariable(''ACTIONS_CACHE_URL'', process.env.ACTIONS_CACHE_URL || '''');
+
+          core.exportVariable(''ACTIONS_RUNTIME_TOKEN'', process.env.ACTIONS_RUNTIME_TOKEN || '''');
+
+          '
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+    - name: Restore bridge files
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
+        path: ./
+    - name: Install LLVM and Clang
+      uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0
+      with:
+        version: ${{ env.LLVM_VERSION }}
+    - name: Ensure unzip is available for Flutter
+      shell: bash
+      run: "if ! command -v unzip >/dev/null; then\n  choco install unzip --yes --no-progress\n  echo \"C:/ProgramData/chocolatey/bin\" >> \"$GITHUB_PATH\"\nfi\n"
+    - name: Install flutter
+      id: flutter
+      uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225
+      with:
+        channel: stable
+        flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
+        architecture: x64
+    - name: Replace engine with rustdesk custom flutter engine
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      run: 'flutter doctor -v
+
+        flutter precache --windows
+
+        Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+
+        # The `main` release is re-uploaded in place: a new engine needs its hash here.
+
+        if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne ''ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e'') { throw ''windows-x64-release.zip: SHA-256 mismatch''
+        }
+
+        Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
+
+        mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+
+        '
+    - name: Patch flutter
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      shell: bash
+      run: "cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))\ncd $(dirname $(dirname $(which flutter)))\nif [[ \"3.24.5\" == ${{env.FLUTTER_VERSION}}\
+        \ ]]; then\n  git apply flutter_3.24.4_dropdown_menu_enableFilter.diff\nfi\n"
+    - name: Get Flutter packages (lockfile enforced)
+      working-directory: flutter
+      run: flutter pub get --enforce-lockfile
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.SCITER_RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Setup vcpkg with Github Actions binary cache
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: C:\vcpkg
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: ${{ true }}
+    - name: Restore vcpkg binary cache
+      id: vcpkg-cache
+      if: ${{ !true }}
+      uses: ./.github/actions/vcpkg-cache-restore
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Install vcpkg dependencies
+      env:
+        VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+        VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
+      run: "if ! $VCPKG_ROOT/vcpkg \\\n  install \\\n  --triplet ${{ matrix.job.vcpkg-triplet }} \\\n  --x-install-root=\"$VCPKG_ROOT/installed\"; then\n  find \"${VCPKG_ROOT}/\" -name \"*.log\" | while\
+        \ read -r _1; do\n    echo \"$_1:\"\n    echo \"======\"\n    cat \"$_1\"\n    echo \"======\"\n    echo \"\"\n  done\n  exit 1\nfi\nhead -n 100 \"${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet\
+        \ }}-rel-out.log\" || true\n"
+      shell: bash
+    - name: Save vcpkg binary cache
+      if: ${{ !true && github.ref == 'refs/heads/master' }}
+      uses: ./.github/actions/vcpkg-cache-save
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Build rustdesk
+      run: "# Windows: build RustDesk\n# --hwcodec is shared by all Windows targets; per-target extras (e.g. --vram) come from the matrix\npython3 .\\build.py --portable --flutter --skip-portable-pack --hwcodec\
+        \ ${{ matrix.job.build-args }}\nmv ./flutter/build/windows/${{ matrix.job.flutter-arch }}/runner/Release ./rustdesk\n\n# Download usbmmidd_v2.zip and extract it to ./rustdesk\nInvoke-WebRequest\
+        \ -Uri https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip -OutFile usbmmidd_v2.zip\nif ((Get-FileHash usbmmidd_v2.zip -Algorithm SHA256).Hash -ne '629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51')\
+        \ { throw 'usbmmidd_v2.zip: SHA-256 mismatch' }\nExpand-Archive usbmmidd_v2.zip -DestinationPath .\nRemove-Item -Path usbmmidd_v2\\Win32 -Recurse\nRemove-Item -Path \"usbmmidd_v2\\deviceinstaller64.exe\"\
+        , \"usbmmidd_v2\\deviceinstaller.exe\", \"usbmmidd_v2\\usbmmidd.bat\"\nmv -Force .\\usbmmidd_v2 ./rustdesk\n\n# Download printer driver files and extract them to ./rustdesk\ntry {\n  Invoke-WebRequest\
+        \ -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip\n  Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip\
+        \ -OutFile printer_driver_adapter.zip\n\n  # Check and move the files. The hashes live here, not in a sha256sums file from the\n  # same release, so replacing the release assets cannot also replace\
+        \ what they are checked against.\n  $checksum_driver = 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'\n  $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip\
+        \ -Algorithm SHA256\n  $checksum_adapter = 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'\n  $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256\n\
+        \  if ($checksum_driver -eq $downloadsum_driver.Hash -and $checksum_adapter -eq $downloadsum_adapter.Hash) {\n      Write-Output \"rustdesk_printer_driver_v4-1.4, checksums match, extract the file.\"\
+        \n      Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .\n      mkdir ./rustdesk/drivers\n      mv -Force .\\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver\n\
+        \      Expand-Archive printer_driver_adapter.zip -DestinationPath .\n      mv -Force .\\printer_driver_adapter.dll ./rustdesk\n  } elseif ($checksum_driver -ne $downloadsum_driver.Hash) {\n    \
+        \  # `exit`, not `throw` or Write-Error: the catch below would swallow those and build without the driver.\n      Write-Output \"::error::rustdesk_printer_driver_v4-1.4.zip: SHA-256 mismatch\"\n\
+        \      exit 1\n  } else {\n      Write-Output \"::error::printer_driver_adapter.zip: SHA-256 mismatch\"\n      exit 1\n  }\n} catch {\n    Write-Host \"Ingore the printer driver error.\"\n}\n"
+    - name: Run the Rust tests
+      if: ${{ !true && matrix.job.arch == 'x86_64' }}
+      shell: bash
+      run: '# The build''s own features, so the tests see the code that ships.
+
+        FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec ${{ matrix.job.build-args }} --print-features)
+
+        cargo test --locked --release --lib --features "$FEATURES"
+
+        # Its Windows tests run nowhere else.
+
+        cargo test --locked --release -p clipboard
+
+        '
+    - name: find Runner.res
+      continue-on-error: true
+      shell: bash
+      run: "runner_res=$(find . -name \"Runner.res\");\nif [ \"$runner_res\" == \"\" ]; then\n  echo \"Runner.res: not found\";\nelse\n  echo \"Runner.res: $runner_res\";\n  cp $runner_res ./libs/portable/Runner.res;\n\
+        \  echo \"list ./libs/portable/Runner.res\";\n  ls -l ./libs/portable/Runner.res;\nfi\n"
+    - name: Download RustDeskTempTopMostWindow artifacts
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      if: ${{ true }}
+      with:
+        name: ${{ matrix.job.arch == 'aarch64' && 'topmostwindow-artifacts-ARM64' || 'topmostwindow-artifacts-x64' }}
+        path: ./rustdesk
+    - name: Upload unsigned
+      if: env.UPLOAD_ARTIFACT == 'true'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: rustdesk-unsigned-windows-${{ matrix.job.arch }}
+        path: rustdesk
+    - name: Build self-extracted executable
+      shell: bash
+      if: env.UPLOAD_ARTIFACT == 'true'
+      run: 'sed -i ''/dpiAware/d'' res/manifest.xml
+
+        pushd ./libs/portable
+
+        pip3 install -r requirements.txt
+
+        python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
+
+        popd
+
+        mkdir -p ./SignOutput
+
+        mv ./target/release/rustdesk-portable-packer.exe ./SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.exe
+
+        '
+    - name: Add MSBuild to PATH
+      uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+      with:
+        msbuild-architecture: ${{ matrix.job.arch == 'aarch64' && 'arm64' || 'x86' }}
+    - name: Build msi
+      if: env.UPLOAD_ARTIFACT == 'true'
+      run: 'pushd ./res/msi
+
+        python preprocess.py --arp -d ../../rustdesk
+
+        nuget restore msi.sln
+
+        $msiPlatform = if (''${{ matrix.job.arch }}'' -eq ''aarch64'') { ''ARM64'' } else { ''x64'' }
+
+        msbuild msi.sln -p:Configuration=Release -p:Platform=$msiPlatform /p:TargetVersion=Windows10
+
+        $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
+
+        mv $msi.FullName ../../SignOutput/rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.msi
+
+        sha256sum ../../SignOutput/rustdesk-*.msi
+
+        '
+    - name: Upload installer and portable exe
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: rustdesk-lowbw-${{ env.VERSION }}-windows-x64
+        path: ./SignOutput
+        if-no-files-found: error
+  build-for-macOS:
+    name: ${{ matrix.job.target }}
+    runs-on: ${{ matrix.job.os }}
+    needs:
+    - generate-bridge
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - target: aarch64-apple-darwin
+          os: macos-15
+          extra-build-args: --screencapturekit
+          extra-cargo-features: ',screencapturekit'
+          arch: aarch64
+          vcpkg-triplet: arm64-osx
+    steps:
+    - name: Export GitHub Actions cache environment variables
+      if: ${{ !true }}
+      uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+      with:
+        script: 'core.exportVariable(''ACTIONS_CACHE_URL'', process.env.ACTIONS_CACHE_URL || '''');
+
+          core.exportVariable(''ACTIONS_RUNTIME_TOKEN'', process.env.ACTIONS_RUNTIME_TOKEN || '''');
+
+          '
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+    - name: Install build runtime
+      run: "brew install llvm create-dmg\n# pkg-config is handled in a separate step, because it may be already installed by `macos-latest`(14.7.1) runner\nif command -v pkg-config &>/dev/null; then\n \
+        \   echo \"pkg-config is already installed\"\nelse\n    brew install pkg-config\nfi\n"
+    - name: Install NASM
+      run: '# Install NASM 2.16.x from official release.
+
+        # Do NOT use `brew install nasm` which installs NASM 3.x.
+
+        # NASM 3.x is a complete rewrite with incompatible CLI options and removed features.
+
+        # aom and other multimedia libraries require NASM 2.x for x86/x86_64 assembly.
+
+        wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+
+        echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+
+        unzip nasm-2.16.03-macosx.zip
+
+        sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+
+        nasm --version
+
+        '
+    - name: Install flutter
+      uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+      with:
+        channel: stable
+        flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_MACOS_ARM_VERSION || env.FLUTTER_VERSION }}
+    - name: Keep CocoaPods for Flutter 3.44 (arm64)
+      if: ${{ matrix.job.arch == 'aarch64' }}
+      run: flutter config --no-enable-swift-package-manager
+    - name: Patch flutter
+      if: ${{ matrix.job.arch == 'x86_64' }}
+      run: "cd $(dirname $(dirname $(which flutter)))\nif [[ \"3.24.5\" == ${{env.FLUTTER_VERSION}} ]]; then\n  git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff\n\
+        fi\n"
+    - name: Workaround for flutter issue
+      shell: bash
+      run: 'cd "$(dirname "$(which flutter)")"
+
+        # https://github.com/flutter/flutter/issues/133533
+
+        sed -i -e ''s/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g'' ../packages/flutter/lib/src/scheduler/binding.dart
+
+        grep -n ''_setFramesEnabledState(false);'' ../packages/flutter/lib/src/scheduler/binding.dart
+
+        '
+    - name: Patch RustDesk sources for Flutter 3.44 (arm64)
+      if: ${{ matrix.job.arch == 'aarch64' }}
+      shell: bash
+      run: 'brew install gnu-sed
+
+        export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+
+        bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+        '
+    - name: Get Flutter packages (lockfile enforced)
+      working-directory: flutter
+      run: flutter pub get --enforce-lockfile
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      with:
+        toolchain: ${{ env.MAC_RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Restore bridge files
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
+        path: ./
+    - name: Run the Dart tests
+      if: ${{ !true }}
+      working-directory: flutter
+      run: flutter test --timeout 60s
+    - name: Setup vcpkg with Github Actions binary cache
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: ${{ true }}
+    - name: Restore vcpkg binary cache
+      id: vcpkg-cache
+      if: ${{ !true }}
+      uses: ./.github/actions/vcpkg-cache-restore
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Install vcpkg dependencies
+      env:
+        VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+      run: "if ! $VCPKG_ROOT/vcpkg \\\n  install \\\n  --x-install-root=\"$VCPKG_ROOT/installed\"; then\n  find \"${VCPKG_ROOT}/\" -name \"*.log\" | while read -r _1; do\n    echo \"$_1:\"\n    echo \"\
+        ======\"\n    cat \"$_1\"\n    echo \"======\"\n    echo \"\"\n  done\n  exit 1\nfi\nhead -n 100 \"${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log\" || true\n"
+    - name: Save vcpkg binary cache
+      if: ${{ !true && github.ref == 'refs/heads/master' }}
+      uses: ./.github/actions/vcpkg-cache-save
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Show version information (Rust, cargo, Clang)
+      shell: bash
+      run: 'clang --version || true
+
+        rustup -V
+
+        rustup toolchain list
+
+        rustup default
+
+        cargo -V
+
+        rustc -V
+
+        '
+    - name: Build rustdesk
+      run: "if [ \"${{ matrix.job.target }}\" = \"aarch64-apple-darwin\" ]; then\n  MIN_MACOS_VERSION=\"12.3\"\n  sed -i -e \"s/MACOSX_DEPLOYMENT_TARGET\\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/\"\
+        \ build.py\n  sed -i -e \"s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/\" flutter/macos/Podfile\n  sed -i -e \"s/osx_minimum_system_version = \\\"[0-9]*.[0-9]*\\\"/osx_minimum_system_version\
+        \ = \\\"${MIN_MACOS_VERSION}\\\"/\" Cargo.toml\n  sed -i -e \"s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/\" flutter/macos/Runner.xcodeproj/project.pbxproj\n\
+        \  echo \"MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}\" >> \"$GITHUB_ENV\"\nfi\n./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}\n"
+    - name: Run the Rust tests
+      if: ${{ !true && matrix.job.arch == 'aarch64' }}
+      run: '# The build''s own features, so the tests see the code that ships. MACOSX_DEPLOYMENT_TARGET
+
+        # comes from the build step''s export.
+
+        FEATURES=$(./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
+
+        cargo test --locked --release --lib --features "$FEATURES"
+
+        # Opt-in, and its macOS tests run nowhere else.
+
+        cargo test --locked --release -p clipboard --features unix-file-copy-paste
+
+        '
+    - name: Sign RustDesk.app (Developer ID if the secrets are set, else ad-hoc)
+      shell: bash
+      env:
+        P12_BASE64: ${{ secrets.MACOS_P12_BASE64 }}
+        P12_PASSWORD: ${{ secrets.MACOS_P12_PASSWORD }}
+        CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+      run: "set -euo pipefail\nAPP=./flutter/build/macos/Build/Products/Release/RustDesk.app\nENT=./flutter/macos/Runner/Release.entitlements\nif [ -n \"$P12_BASE64\" ] && [ -n \"$P12_PASSWORD\" ] && [\
+        \ -n \"$CODESIGN_IDENTITY\" ]; then\n  KEYCHAIN=\"$RUNNER_TEMP/lowbw-signing.keychain-db\"\n  KC_PASS=\"$(openssl rand -hex 24)\"\n  security create-keychain -p \"$KC_PASS\" \"$KEYCHAIN\"\n  security\
+        \ set-keychain-settings -lut 21600 \"$KEYCHAIN\"\n  security unlock-keychain -p \"$KC_PASS\" \"$KEYCHAIN\"\n  printf \"%s\" \"$P12_BASE64\" | base64 --decode > \"$RUNNER_TEMP/cert.p12\"\n  security\
+        \ import \"$RUNNER_TEMP/cert.p12\" -k \"$KEYCHAIN\" -P \"$P12_PASSWORD\" -T /usr/bin/codesign\n  rm -f \"$RUNNER_TEMP/cert.p12\"\n  security set-key-partition-list -S apple-tool:,apple:,codesign:\
+        \ -s -k \"$KC_PASS\" \"$KEYCHAIN\" >/dev/null\n  security list-keychains -d user -s \"$KEYCHAIN\" $(security list-keychains -d user | tr -d '\"')\n  security find-identity -v -p codesigning \"$KEYCHAIN\"\
+        \n  IDENTITY=\"$CODESIGN_IDENTITY\"\n  echo \"MAC_SIGNED=1\" >> \"$GITHUB_ENV\"\nelse\n  echo \"::notice::MACOS_P12_BASE64 / MACOS_P12_PASSWORD / MACOS_CODESIGN_IDENTITY not set, signing ad-hoc\
+        \ (users have to allow the app in Privacy & Security)\"\n  IDENTITY=-\nfi\nif [ -f ./.github/scripts/sign-macos-app.sh ]; then\n  bash ./.github/scripts/sign-macos-app.sh \"$APP\" \"$IDENTITY\"\
+        \ \"$ENT\"\nelse\n  ts=; [ \"$IDENTITY\" = - ] || ts=--timestamp\n  codesign --force --deep --options runtime $ts --sign \"$IDENTITY\" --entitlements \"$ENT\" \"$APP\"\n  codesign --verify --deep\
+        \ --strict --verbose=2 \"$APP\"\nfi\n"
+    - name: create unsigned dmg
+      if: env.UPLOAD_ARTIFACT == 'true'
+      run: 'CREATE_DMG="$(command -v create-dmg)"
+
+        CREATE_DMG="$(readlink -f "$CREATE_DMG")"
+
+        sed -i -e ''s/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/'' "$CREATE_DMG"
+
+        create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg ./flutter/build/macos/Build/Products/Release/RustDesk.app
+
+        '
+    - name: Sign, notarize and staple the dmg (when the secrets are set)
+      shell: bash
+      if: env.UPLOAD_ARTIFACT == 'true'
+      env:
+        CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+        NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+        NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+        NOTARY_KEY_P8_BASE64: ${{ secrets.MACOS_NOTARY_KEY_P8_BASE64 }}
+      run: "set -euo pipefail\nDMG=\"rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg\"\nif [ \"${MAC_SIGNED:-0}\" != 1 ]; then echo \"ad-hoc build, dmg left as is\"; exit 0; fi\ncodesign --force\
+        \ --timestamp --sign \"$CODESIGN_IDENTITY\" \"$DMG\"\nif [ -z \"$NOTARY_KEY_ID\" ] || [ -z \"$NOTARY_ISSUER_ID\" ] || [ -z \"$NOTARY_KEY_P8_BASE64\" ]; then\n  echo \"::warning::MACOS_NOTARY_KEY_ID\
+        \ / MACOS_NOTARY_ISSUER_ID / MACOS_NOTARY_KEY_P8_BASE64 not set: the dmg is signed but not notarized, so macOS still asks users to allow it\"\n  exit 0\nfi\nKEY=\"$RUNNER_TEMP/AuthKey_$NOTARY_KEY_ID.p8\"\
+        \nprintf \"%s\" \"$NOTARY_KEY_P8_BASE64\" | base64 --decode > \"$KEY\"\nxcrun notarytool submit \"$DMG\" --key \"$KEY\" --key-id \"$NOTARY_KEY_ID\" --issuer \"$NOTARY_ISSUER_ID\" --wait --timeout\
+        \ 60m | tee notary.log\nrm -f \"$KEY\"\ngrep -q \"status: Accepted\" notary.log || { echo \"::error::notarization was not accepted, see the log above (xcrun notarytool log <id> shows why)\"; exit\
+        \ 1; }\nxcrun stapler staple \"$DMG\"\nxcrun stapler validate \"$DMG\"\nspctl --assess --type open --context context:primary-signature --verbose=2 \"$DMG\"\necho \"MAC_NOTARIZED=1\" >> \"$GITHUB_ENV\"\
+        \n"
+    - name: Record whether the dmg is notarized
+      id: mac_flag
+      shell: bash
+      run: 'echo "notarized=${MAC_NOTARIZED:-0}" >> "$GITHUB_OUTPUT"
+
+        '
+    - name: Upload unsigned macOS app
+      if: env.UPLOAD_ARTIFACT == 'true'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      with:
+        name: rustdesk-unsigned-macos-${{ matrix.job.arch }}
+        path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.dmg
+    - name: Rename rustdesk
+      if: env.UPLOAD_ARTIFACT == 'true'
+      shell: bash
+      env:
+        VERSION: ${{ env.VERSION }}
+        ARCH: ${{ matrix.job.arch }}
+      run: "if [ -f \"rustdesk-${VERSION}.dmg\" ]; then\n    mv \"rustdesk-${VERSION}.dmg\" \"rustdesk-${VERSION}-${ARCH}.dmg\"\nfi\ntest -f \"rustdesk-${VERSION}-${ARCH}.dmg\"\n"
+    outputs:
+      notarized: ${{ steps.mac_flag.outputs.notarized }}
+  build-rustdesk-linux:
+    needs:
+    - generate-bridge
+    name: build rustdesk linux ${{ matrix.job.target }}
+    runs-on: ${{ matrix.job.on }}
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+        - arch: x86_64
+          target: x86_64-unknown-linux-gnu
+          distro: ubuntu18.04
+          'on': ubuntu-22.04
+          deb_arch: amd64
+          vcpkg-triplet: x64-linux
+    steps:
+    - name: Export GitHub Actions cache environment variables
+      if: ${{ !true }}
+      uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
+      with:
+        script: 'core.exportVariable(''ACTIONS_CACHE_URL'', process.env.ACTIONS_CACHE_URL || '''');
+
+          core.exportVariable(''ACTIONS_RUNTIME_TOKEN'', process.env.ACTIONS_RUNTIME_TOKEN || '''');
+
+          '
+    - name: Maximize build space
+      run: "sudo rm -rf /opt/ghc\nsudo rm -rf /usr/local/lib/android\nsudo rm -rf /usr/share/dotnet\nsudo apt-get update -y\nsudo apt-get install -y nasm\nif [[ \"${{ matrix.job.arch }}\" == \"x86_64\"\
+        \ ]]; then\n  sudo apt-get install -y qemu-user-static\nfi\n"
+    - name: Checkout source code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      with:
+        persist-credentials: false
+        submodules: recursive
+    - name: Set Swap Space
+      uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c
+      with:
+        swap-size-gb: 12
+    - name: Free Space
+      run: 'df -h
+
+        free -m
+
+        '
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      with:
+        toolchain: ${{ env.RUST_VERSION }}
+        targets: ${{ matrix.job.target }}
+        components: rustfmt
+    - name: Save Rust toolchain version
+      run: 'RUST_TOOLCHAIN_VERSION=$(cargo --version | awk ''{print $2}'')
+
+        echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
+
+        '
+    - name: Disable rust bridge build
+      run: '# only build cdylib
+
+        sed -i  "s/\[\"cdylib\", \"staticlib\", \"rlib\"\]/\[\"cdylib\"\]/g" Cargo.toml
+
+        '
+    - name: Restore bridge files
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: bridge-artifact
+        path: ./
+    - name: Install CMake for vcpkg on Linux ARM64
+      if: matrix.job.arch == 'aarch64' && env.UPLOAD_ARTIFACT == 'true'
+      run: 'python3 -m pip install --user "cmake==${VCPKG_CMAKE_VERSION}"
+
+        user_base="$(python3 -m site --user-base)"
+
+        "${user_base}/bin/cmake" --version
+
+        echo "${user_base}/bin" >> "${GITHUB_PATH}"
+
+        '
+    - name: Setup vcpkg with Github Actions binary cache
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
+      with:
+        vcpkgDirectory: /opt/artifacts/vcpkg
+        vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+        doNotCache: ${{ true }}
+    - name: Restore vcpkg binary cache
+      id: vcpkg-cache
+      if: ${{ !true && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
+      uses: ./.github/actions/vcpkg-cache-restore
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Install vcpkg dependencies
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      env:
+        VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
+      run: "sudo apt install -y libva-dev && apt show libva-dev\nif ! $VCPKG_ROOT/vcpkg \\\n  install \\\n  --triplet ${{ matrix.job.vcpkg-triplet }} \\\n  --x-install-root=\"$VCPKG_ROOT/installed\"; then\n\
+        \  find \"${VCPKG_ROOT}/\" -name \"*.log\" | while read -r _1; do\n    echo \"$_1:\"\n    echo \"======\"\n    cat \"$_1\"\n    echo \"======\"\n    echo \"\"\n  done\n  exit 1\nfi\nhead -n 100\
+        \ \"${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log\" || true\n"
+      shell: bash
+    - name: Save vcpkg binary cache
+      if: ${{ !true && github.ref == 'refs/heads/master' && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
+      uses: ./.github/actions/vcpkg-cache-save
+      with:
+        name: ${{ matrix.job.target }}
+    - name: Restore bridge files
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        name: bridge-artifact
+        path: ./
+    - name: Build libdrmtap
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      run: "sudo apt-get install -y meson ninja-build pkg-config \\\n  libdrm-dev libegl1-mesa-dev libgles2-mesa-dev\npython3 - <<'PY'\nimport importlib.util, sys\nspec = importlib.util.spec_from_file_location(\"\
+        b\", \"build.py\")\nb = importlib.util.module_from_spec(spec)\nsys.argv = [\"build.py\"]\nspec.loader.exec_module(b)\nprint(f\"::notice::built {b.build_libdrmtap_so()}\")\nPY\n"
+      shell: bash
+    - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8
+      name: Build rustdesk
+      id: vcpkg
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      with:
+        arch: ${{ matrix.job.arch }}
+        distro: ${{ matrix.job.distro }}
+        githubToken: ${{ !true && github.token || '' }}
+        setup: 'ls -l "${PWD}"
+
+          ls -l /opt/artifacts/vcpkg/installed
+
+          '
+        dockerRunArgs: '--volume "${PWD}:/workspace"
+
+          --volume "/opt/artifacts:/opt/artifacts"
+
+          '
+        shell: /bin/bash
+        install: "apt-get update -y\necho -e \"installing deps\"\napt-get install -y \\\n   build-essential \\\n   clang \\\n   cmake \\\n   curl \\\n   gcc \\\n   git \\\n   g++ \\\n   libayatana-appindicator3-dev\
+          \ \\\n   libasound2-dev \\\n   libclang-10-dev \\\n   libgstreamer1.0-dev \\\n   libgstreamer-plugins-base1.0-dev \\\n   libgtk-3-dev \\\n   libpulse-dev \\\n   libva-dev \\\n   libxcb-randr0-dev\
+          \ \\\n   libxcb-shape0-dev \\\n   libxcb-xfixes0-dev \\\n   libxdo-dev \\\n   libxfixes-dev \\\n   llvm-10-dev \\\n   nasm \\\n   ninja-build \\\n   pkg-config \\\n   tree \\\n   python3 \\\n\
+          \   rpm \\\n   unzip \\\n   wget \\\n   xz-utils \\\n   libssl-dev\n# we have libopus compiled by us.\napt-get remove -y libopus-dev || true\n# output devs\nls -l ./\ntree -L 3 /opt/artifacts/vcpkg/installed\n"
+        run: "# disable git safe.directory\ngit config --global --add safe.directory \"*\"\n# rust\npushd /opt\n# do not use rustup, because memory overflow in qemu\nwget -O rust.tar.gz https://static.rust-lang.org/dist/rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{\
+          \ matrix.job.target }}.tar.gz\n# From static.rust-lang.org/dist/channel-rust-<version>.toml; a new Rust version or target needs its line.\ncase rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target\
+          \ }} in\n  rust-1.75.0-x86_64-unknown-linux-gnu) RUST_SHA256=473978b6f8ff216389f9e89315211c6b683cf95a966196e7914b46e8cf0d74f6 ;;\n  rust-1.75.0-aarch64-unknown-linux-gnu) RUST_SHA256=30828cd904fcfb47f1ac43627c7033c903889ea4aca538f53dcafbb3744a9a73\
+          \ ;;\nesac\necho \"${RUST_SHA256:?no pinned SHA-256 for this Rust tarball}  rust.tar.gz\" | sha256sum -c - || exit 1\ntar -zxvf rust.tar.gz > /dev/null && rm rust.tar.gz\ncd rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{\
+          \ matrix.job.target }} && ./install.sh\nrm -rf rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }}\n# edit config\nmkdir -p ~/.cargo/\necho \"\"\"\n  [source.crates-io]\n  registry =\
+          \ 'https://github.com/rust-lang/crates.io-index'\n\"\"\" > ~/.cargo/config\ncat ~/.cargo/config\n# start build\npushd /workspace\nexport VCPKG_ROOT=/opt/artifacts/vcpkg\n# use the .so built on\
+          \ the runner; build.py checks it is the pinned checkout\nexport DRMTAP_PREBUILT_DIR=/workspace/third_party/libdrmtap/build-pkg\nif [[ \"${{ matrix.job.arch }}\" == \"aarch64\" ]]; then\n  export\
+          \ JOBS=\"--jobs 3\"\nelse\n  export JOBS=\"\"\nfi\necho $JOBS\ncargo build --locked --lib $JOBS --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release\nrm -rf target/release/deps\
+          \ target/release/build\nrm -rf ~/.cargo\n\n# Setup Flutter\n# disable git safe.directory\ngit config --global --add safe.directory \"*\"\npushd /workspace\ncase ${{ matrix.job.arch }} in\n  aarch64)\n\
+          \    export PATH=/opt/flutter-elinux/bin:$PATH\n    sed -i \"s/flutter build linux --release/flutter-elinux build linux --verbose/g\" ./build.py\n    sed -i \"s/x64\\/release/arm64\\/release/g\"\
+          \ ./build.py\n  ;;\n  x86_64)\n    export PATH=/opt/flutter/bin:$PATH\n  ;;\nesac\npopd\npushd /opt\nwget https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${{\
+          \ env.FLUTTER_VERSION }}-stable.tar.xz\n# From flutter_infra_release/releases/releases_linux.json; a new FLUTTER_VERSION needs its line.\ncase ${{ env.FLUTTER_VERSION }} in\n  3.24.5) FLUTTER_SHA256=a7c82f551a9eae018e078f6bb186171e5a77920d35a3d75a61d9a593d0a9e4ae\
+          \ ;;\nesac\necho \"${FLUTTER_SHA256:?no pinned SHA-256 for this Flutter tarball}  flutter_linux_${{ env.FLUTTER_VERSION }}-stable.tar.xz\" | sha256sum -c - || exit 1\ntar xf flutter_linux_${{\
+          \ env.FLUTTER_VERSION }}-stable.tar.xz\ncase ${{ matrix.job.arch }} in\n  aarch64)\n    # clone repo and reset to flutter ${{ env.FLUTTER_VERSION }}, by commit because a tag can be moved\n   \
+          \ case ${{ env.FLUTTER_VERSION }} in\n      3.24.5) ELINUX_COMMIT=ac5e8387cdeadece7ed747d99da24d02adb354a6 ;;\n    esac\n    git clone https://github.com/sony/flutter-elinux.git || true\n    pushd\
+          \ flutter-elinux\n      git fetch\n      git reset --hard \"${ELINUX_COMMIT:?no pinned flutter-elinux commit for this FLUTTER_VERSION}\" || exit 1\n      bin/flutter-elinux doctor -v\n      bin/flutter-elinux\
+          \ precache --linux\n    popd\n    cp -R flutter/bin/cache/artifacts/engine/linux-x64/shader_lib flutter-elinux/flutter/bin/cache/artifacts/engine/linux-arm64\n    rm -rf flutter\n  ;;\n  x86_64)\n\
+          \    flutter doctor -v\n  ;;\nesac\n\nif [[ \"3.24.5\" == ${{ env.FLUTTER_VERSION }} ]]; then\n  case ${{ matrix.job.arch }} in\n    aarch64)\n      pushd /opt/flutter-elinux/flutter\n    ;;\n\
+          \    x86_64)\n      pushd /opt/flutter\n    ;;\n  esac\n  git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff\n  popd\nfi\n\n# build flutter\npushd\
+          \ /workspace\nexport CARGO_INCREMENTAL=0\nexport DEB_ARCH=${{ matrix.job.deb_arch }}\npushd flutter\ncase ${{ matrix.job.arch }} in\n  aarch64)\n    flutter-elinux pub get --enforce-lockfile ||\
+          \ exit 1\n  ;;\n  x86_64)\n    flutter pub get --enforce-lockfile || exit 1\n  ;;\nesac\npopd\npython3 ./build.py --flutter --skip-cargo\nif [[ \"${{ matrix.job.arch }}\" == \"x86_64\" && \"${{\
+          \ true }}\" == \"false\" ]]; then\n  pushd /workspace/flutter\n  flutter test --no-pub --timeout 60s || exit 1\n  popd\nfi\nfor name in rustdesk*??.deb; do\n  mv \"$name\" \"\
+          ${name%%.deb}-${{ matrix.job.arch }}.deb\"\ndone\n\n# The rpm must carry libdrmtap, and must not inherit its glibc requirement: the spec\n# excludes /usr/lib/rustdesk from auto-requires, so hosts\
+          \ whose glibc is older than the\n# runner's still install it. Everything else here is built against this container's\n# glibc 2.27 (the x86_64 Flutter engine needs 2.18), so on x86_64 any 2.28+\
+          \ requirement\n# can only have come from libdrmtap; the aarch64 flutter-elinux engine is not measured.\ncheck_rpm_drm() {\n  if ! rpm -qlp \"$1\" | grep -qx /usr/lib/rustdesk/libdrmtap.so.0; then\n\
+          \    echo \"::error::$1 has no /usr/lib/rustdesk/libdrmtap.so.0\"\n    exit 1\n  fi\n  if [[ \"${{ matrix.job.arch }}\" == \"x86_64\" ]] && rpm -qpR \"$1\" | grep -E 'GLIBC_2\\.(2[89]|[3-9][0-9])';\
+          \ then\n    echo \"::error::$1 requires a newer glibc than its build container; libdrmtap's requirements leaked in\"\n    exit 1\n  fi\n}\n\n# rpm package\necho -e \"start packaging fedora package\"\
+          \npushd /workspace\ncase ${{ matrix.job.arch }} in\n  aarch64)\n    sed -i \"s/linux\\/x64/linux\\/arm64/g\" ./res/rpm-flutter.spec\n    ;;\nesac\nHBB=`pwd` rpmbuild ./res/rpm-flutter.spec -bb\n\
+          pushd ~/rpmbuild/RPMS/${{ matrix.job.arch }}\nfor name in rustdesk*??.rpm; do\n    check_rpm_drm \"$name\"\n    mv \"$name\" /workspace/\"${name%%.rpm}.rpm\"\ndone\n\n# rpm suse package\necho\
+          \ -e \"start packaging suse package\"\npushd /workspace\ncase ${{ matrix.job.arch }} in\n  aarch64)\n    sed -i \"s/linux\\/x64/linux\\/arm64/g\" ./res/rpm-flutter-suse.spec\n    ;;\nesac\nHBB=`pwd`\
+          \ rpmbuild ./res/rpm-flutter-suse.spec -bb\npushd ~/rpmbuild/RPMS/${{ matrix.job.arch }}\nfor name in rustdesk*??.rpm; do\n    check_rpm_drm \"$name\"\n    mv \"$name\" /workspace/\"${name%%.rpm}-suse.rpm\"\
+          \ndone\n"
+    - name: Check the deb carries libdrmtap
+      if: matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true'
+      run: "set -euo pipefail\n# Resolve by glob, not from env.VERSION: build.py names the deb from Cargo.toml, so a\n# hardcoded name fails with a bare exit 1 the first time those two drift.\nshopt -s\
+        \ nullglob\ndebs=(rustdesk-*-${{ matrix.job.arch }}.deb)\nif [ \"${#debs[@]}\" -ne 1 ]; then\n  echo \"::error::expected one rustdesk-*-${{ matrix.job.arch }}.deb, found ${#debs[@]}: ${debs[*]-none}\"\
+        \n  exit 1\nfi\ndeb=\"${debs[0]}\"\ncontents=\"$(dpkg -c \"$deb\")\"\nif [[ ! \"$contents\" =~ usr/lib/rustdesk/libdrmtap\\.so\\.0\\.[0-9]+\\.[0-9]+ ]]; then\n  echo \"::error::$deb has no versioned\
+        \ libdrmtap.so.0.x.y\"\n  exit 1\nfi\nif [[ \"$contents\" != *\"usr/lib/rustdesk/libdrmtap.so.0 ->\"* ]]; then\n  echo \"::error::$deb has no libdrmtap.so.0 soname symlink\"\n  exit 1\nfi\nrm -rf\
+        \ /tmp/deb && dpkg-deb -R \"$deb\" /tmp/deb\nif ! grep -qF /usr/lib/rustdesk/libdrmtap.so.0 /tmp/deb/usr/share/rustdesk/lib/librustdesk.so; then\n  echo \"::error::$deb was not built with the drm\
+        \ feature\"\n  exit 1\nfi\n"
+      shell: bash
+    - name: Upload deb
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+      if: env.UPLOAD_ARTIFACT == 'true' || matrix.job.arch == 'x86_64'
+      with:
+        name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+        path: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+  publish-release:
+    name: Publish pre-release on this fork
+    needs:
+    - build-for-windows-flutter
+    - build-for-macOS
+    - build-rustdesk-linux
+    if: ${{ !cancelled() && contains(needs.*.result, 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - name: Download packages
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+      with:
+        pattern: rustdesk-*
+        path: dist
+    - name: Publish lowbw-<version> pre-release
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        NOTES: "## RustDesk 低带宽版 $VERSION\n\n基于官方 RustDesk $VERSION，加入：逐帧确认和帧窗口流控（按实测到达速率限码率）、libaom 低码率模式、灰度画面。\n灰度开关在会话窗口的\"显示\"菜单里：\"灰度画面（省带宽）\"。主控和被控两端都要装这个版本。\n$SIGN_CN\n\n$MAC_CN\n### Windows\nSmartScreen\
+          \ 拦截时点\"更多信息 → 仍要运行\"。\n\n### Ubuntu\n    sudo apt install ./rustdesk-$VERSION-x86_64.deb\n\n---\n\n## RustDesk low-bandwidth build $VERSION\n\nOfficial RustDesk $VERSION plus per-frame acks with\
+          \ a frame window (bitrate capped by the measured delivery rate), a libaom low-bitrate mode, and a grayscale option (Display menu in the session window, \"灰度画面（省带宽）\"). Install it on both sides.\
+          \ $SIGN_EN\n\n$MAC_EN\n**Windows:** if SmartScreen blocks it, click \"More info → Run anyway\".\n"
+        MAC_CN_UNSIGNED: "### macOS（Apple 芯片）第一次打不开怎么办\n1. 打开 dmg，把 RustDesk 拖进\"应用程序\"。\n2. 双击打开 RustDesk，被拦时点\"完成\"。\n3. 打开\"系统设置 → 隐私与安全性\"，拉到最下面，在 RustDesk 那一行点\"仍要打开\"，再输入开机密码确认。以后就能正常打开。\n\n如果提示\"\
+          已损坏，无法打开\"，打开\"终端\"，粘贴下面这行并回车，然后重新打开：\n\n    xattr -cr /Applications/RustDesk.app\n"
+        MAC_EN_UNSIGNED: '**macOS (Apple silicon), first launch:** drag RustDesk to Applications and open it. When macOS blocks it, go to System Settings → Privacy & Security, scroll down, click "Open Anyway"
+          next to RustDesk and confirm. If macOS says the app is damaged, run `xattr -cr /Applications/RustDesk.app` in Terminal and open it again.
+
+          '
+        MAC_NOTARIZED: ${{ needs.build-for-macOS.outputs.notarized || '0' }}
+      run: "set -euo pipefail\ncase \"$GITHUB_REF_NAME\" in\n  *-\"$VERSION\") ;;\n  *) echo \"::notice::$GITHUB_REF_NAME does not end in -$VERSION, so nothing is published\"; exit 0 ;;\nesac\ntag=\"lowbw-$VERSION\"\
+        \nmapfile -t files < <(find dist -type f \\( -name '*.dmg' -o -name '*.deb' -o -name '*.exe' -o -name '*.msi' \\) | sort)\n[ ${#files[@]} -gt 0 ] || { echo \"::error::no packages were built\"; exit\
+        \ 1; }\nprintf \"%s\\n\" \"${files[@]}\"\npython3 - <<'PY' > notes.md\nimport os\ne = os.environ\nif e.get(\"MAC_NOTARIZED\") == \"1\":\n    sign_cn = \"macOS 包已用 Developer ID 签名并经苹果公证，双击即可打开；Windows\
+        \ 和 Ubuntu 包未签名，仅供测试。\"\n    sign_en = \"The macOS package is signed with a Developer ID and notarized by Apple; the Windows and Ubuntu packages are unsigned test builds.\"\n    mac_cn = \"### macOS（Apple\
+        \ 芯片）\\n打开 dmg，把 RustDesk 拖进\\u201c应用程序\\u201d，双击打开即可。\\n\"\n    mac_en = \"**macOS (Apple silicon):** open the dmg, drag RustDesk to Applications and open it.\\n\"\nelse:\n    sign_cn, sign_en\
+        \ = \"这些安装包没有签名，仅供测试。\", \"Unsigned test builds.\"\n    mac_cn, mac_en = e[\"MAC_CN_UNSIGNED\"], e[\"MAC_EN_UNSIGNED\"]\nmac_cn, mac_en = mac_cn.rstrip(\"\\n\") + \"\\n\", mac_en.rstrip(\"\\n\"\
+        ) + \"\\n\"\nn = e[\"NOTES\"].replace(\"$SIGN_CN\", sign_cn).replace(\"$SIGN_EN\", sign_en)\nn = n.replace(\"$MAC_CN\", mac_cn).replace(\"$MAC_EN\", mac_en).replace(\"$VERSION\", e[\"VERSION\"])\n\
+        print(n, end=\"\")\nPY\nif gh release view \"$tag\" >/dev/null 2>&1; then gh release delete \"$tag\" --cleanup-tag --yes; fi\ngh release create \"$tag\" --target \"$GITHUB_SHA\" --prerelease \\\n\
+        \  --title \"RustDesk $VERSION 低带宽版 (lowbw)\" --notes-file notes.md \"${files[@]}\"\necho \"Published $tag: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$tag\" >> \"$GITHUB_STEP_SUMMARY\"\n"

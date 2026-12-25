@@ -533,7 +533,9 @@ impl FuseServer {
         offset: i64,
         size: u32,
     ) -> Result<Vec<u8>, std::io::Error> {
-        let request_stream_id = rand::random();
+        // Low-bandwidth build: ids from `PREFETCH_STREAM_BASE` up belong to the read-ahead.
+        let request_stream_id: i32 =
+            rand::random::<i32>() & (crate::platform::file_prefetch::PREFETCH_STREAM_BASE - 1);
         let cb_requested = unsafe {
             // convert `size` from u32 to i32
             // yet with same bit representation
@@ -553,10 +555,25 @@ impl FuseServer {
             clip_data_id: node.clip_data_id,
         };
 
-        send_data(node.conn_id, request.clone()).map_err(|e| {
-            log::error!("failed to send file list to channel: {:?}", e);
-            std::io::Error::new(std::io::ErrorKind::Other, e)
-        })?;
+        // Low-bandwidth build: the kernel reads the mount in small pieces, one round trip each.
+        // `file_prefetch` keeps the following ranges in flight and answers later reads from them.
+        crate::platform::file_prefetch::note_size(
+            node.conn_id,
+            true,
+            node.clip_data_id,
+            node.index as i32,
+            node.attributes.size,
+        );
+        match crate::platform::file_prefetch::on_outgoing_request(node.conn_id, &request) {
+            crate::platform::file_prefetch::OutgoingAction::Answer(data) => return Ok(data),
+            crate::platform::file_prefetch::OutgoingAction::Wait => {}
+            crate::platform::file_prefetch::OutgoingAction::Send => {
+                send_data(node.conn_id, request.clone()).map_err(|e| {
+                    log::error!("failed to send file list to channel: {:?}", e);
+                    std::io::Error::new(std::io::ErrorKind::Other, e)
+                })?;
+            }
+        }
 
         let mut retry_times = 0;
 
@@ -573,12 +590,23 @@ impl FuseServer {
                     stream_id,
                     requested_data,
                 } => {
-                    if stream_id != request_stream_id {
+                    let mut mine = None;
+                    for d in crate::platform::file_prefetch::on_incoming_response(
+                        node.conn_id,
+                        msg_flags,
+                        stream_id,
+                        requested_data,
+                    ) {
+                        if d.stream_id == request_stream_id {
+                            mine = Some(d);
+                        }
+                    }
+                    let Some(d) = mine else {
                         log::debug!("stream id mismatch, ignore");
                         continue;
-                    }
+                    };
 
-                    if msg_flags & 1 == 0 {
+                    if d.msg_flags & 1 == 0 {
                         retry_times += 1;
                         if retry_times > READ_RETRY {
                             return Err(std::io::Error::new(
@@ -593,7 +621,7 @@ impl FuseServer {
                         })?;
                         continue;
                     }
-                    return Ok(requested_data);
+                    return Ok(d.data);
                 }
                 _ => {
                     return Err(std::io::Error::new(

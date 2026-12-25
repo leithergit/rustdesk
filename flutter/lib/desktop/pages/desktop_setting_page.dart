@@ -601,14 +601,15 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb && !bind.isCustomClient())
+      // Low-bandwidth build: official updates are off, so these two options are hidden.
+      if (false && !isWeb && !bind.isCustomClient())
         _OptionCheckBox(
           context,
           'Check for software update on startup',
           kOptionEnableCheckUpdate,
           isServer: false,
         ),
-      if (showAutoUpdate)
+      if (false && showAutoUpdate)
         _OptionCheckBox(
           context,
           'Auto update',
